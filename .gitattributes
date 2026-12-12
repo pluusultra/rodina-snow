@@ -1,0 +1,4 @@
+assets/* -text
+plugin/compat/legacy-1.6.lua -text
+*.cmd text eol=crlf
+assets/RodinaSnow.bin filter=lfs diff=lfs merge=lfs -text

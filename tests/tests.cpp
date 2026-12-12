@@ -1,0 +1,523 @@
+#include "snow.cpp"
+#include <cassert>
+#include <cstdio>
+int main(){setvbuf(stdout,nullptr,_IONBF,0);
+ {
+   vector<unsigned char> pixels(RW*RW*2);
+   D3DLOCKED_RECT l{RW*2,pixels.data()};
+   for(int y=30;y<90;y++)for(int x=20;x<32;x++)roadWin[y*RW+x]=255;
+   uploadRoads(l);
+   assert(pixels[2*(50*RW+20)+1]==12&&pixels[2*(50*RW+25)+1]==72);
+   memset(roadWin,0,sizeof roadWin);
+ }
+ assert(depthScale==2&&driftDistance==140&&trackDistance==30);
+ snow_track_distance(0);assert(trackDistance==10);
+ snow_track_distance(100);assert(trackDistance==36);
+ snow_track_distance(30);
+ snow_distance(200);assert(driftDistance==140);snow_distance(116);
+ assert(snow_stream((string(getenv("GAME_ROOT"))+"/rodina/effectsPC.txd").c_str())==1);
+ assert(snow_trees("../assets/RodinaSnow.trees")>0);
+ for(int id:{10796,5024,14900})assert(find(treeModels.begin(),treeModels.end(),id)!=treeModels.end());
+ assert(find(treeNames.begin(),treeNames.end(),"autosch_bridge_wall_2")==treeNames.end());
+ {
+   alignas(4) BYTE car[0x700]{},frames[4][0x80]{};
+   int nodes[]={7,5,4,2};float offsets[8]{};
+   assert(!snow_axles(unsigned(car),offsets));
+   for(int i=0;i<4;i++){
+     ((BYTE**)(car+0x648))[nodes[i]]=frames[i];
+     float* pos=(float*)(frames[i]+0x40);
+     pos[0]=i<2?-.88f:.88f;pos[1]=i%2?1.52f:-1.29f;
+   }
+   assert(snow_axles(unsigned(car),offsets)&&offsets[0]==-.88f&&offsets[3]==1.52f&&offsets[5]==-1.29f&&offsets[6]==.88f);
+   puts("PASS wheel node offsets and fallback");
+ }
+ for(auto n:{"autosch_land_bush_1","pberk2","picea_abies1","vetvicky"})assert(find(treeNames.begin(),treeNames.end(),n)!=treeNames.end());
+ asyncBuild=false;easeSeconds=0;
+ {
+   // Server object from its collision: a 20x20 m grass floor, a roof slab over x 0..12.
+   snow_reset();
+   DynModel m;m.model=9999;m.ok=true;m.size=20;
+   auto quad=[&](float x0,float y0,float x1,float y1,float z,bool up,uint8_t sf){
+     float q[4][3]={{x0,y0,z},{x1,y0,z},{x1,y1,z},{x0,y1,z}};int o[2][3]={{0,1,2},{0,2,3}};
+     for(auto& tt:o){for(int k=0;k<3;k++){int c=up?tt[k]:tt[2-k];for(int a=0;a<3;a++)m.tri.push_back(q[c][a]);}m.surf.push_back(sf);}
+   };
+   quad(-10,-10,10,10,0,true,9);quad(0,-12,12,12,4,false,8);quad(0,-12,12,12,4.2f,true,8);
+   dynModels.push_back(m);
+   DynObj o{9999,{1,0,0,0,1,0,0,0,1,100,100,50}};
+   rebuildDyn({o});
+   int open=0,shut=0,roof=0;
+   for(auto& v:dynVerts){
+     int a=int(v.color>>24);
+     if(v.z>53)roof+=a>200;
+     else if(v.x<95)open+=a>200;
+     else if(v.x>109)shut+=a<40;
+   }
+   printf("Server object: %zu tris, open floor %d, floor under roof bare %d, roof top %d\n",dynVerts.size()/3,open,shut,roof);
+   assert(dynVerts.size()==12&&open>=3&&shut>=2&&roof>=4);
+   snow_mode(1,0);for(int i=0;i<3;i++)snow_tick(96,100,51,.016f,1);
+   build();
+   const Cell* c=surf(int(round(94/step)),int(round(100/step)));
+   assert(c&&abs(c->z-50)<.01f&&c->cover>.9f);
+   bool drift=false;for(auto& v:mesh)if(abs(v.x-94)<.5f&&abs(v.y-100)<.5f&&v.z>50.1f)drift=true;
+   assert(drift);
+   snow_depth(2.5f);build();float hi=0;for(auto& v:mesh)hi=max(hi,v.z-50);snow_depth(1);build();float lo=0;for(auto& v:mesh)lo=max(lo,v.z-50);
+   printf("Drift on the object %.2f m, depth 250%%: %.2f m\n",lo,hi);assert(hi>lo*1.8f);
+   snow_stain(94,100,50,.3f);snow_stain(94.1f,100,50,.3f);assert(stains[0].amount>.59f&&stains[1].amount==0);
+   dynVerts.clear();++dynVersion;dynModels.clear();
+ }
+ snow_reset();snow_mode(0,1);
+ for(int i=0;i<600;i++)snow_tick(0,0,1,.1f,1);
+ assert(fabs(amount-.5f)<.001f);
+ float p[2];int count=0;
+ while(snow_query(p,0)){
+  snow_sample(p[0],p[1],0,1,p[0]<-2,p[0]>2);count++;
+ }
+ assert(count>2700);build();auto mid=mesh.size();
+ assert(mid>0&&at(-5,0).cover==0&&at(5,0).cover<at(0,0).cover);
+ snow_mark(0,0,1,1);assert(at(0,0).track==1);snow_fade(36);assert(at(0,0).track>.39f&&at(0,0).track<.41f);snow_fade(25);assert(at(0,0).track==0);
+ snow_mode(1,0);build();assert(mesh.size()>0 && maxDepth>.25f);printf("Peak drift %.2fm\n",maxDepth);
+ auto heightAt=[](float x,float y){
+   for(auto v:mesh)if(abs(v.x-x)<.001f&&abs(v.y-y)<.001f)return v.z;
+   return -100.f;
+ };
+ float original=heightAt(0,0);assert(original>.06f);
+ assert(snow_step(0,0,0,1,0)==1);
+ build();
+ float pressed=heightAt(0,0);
+ printf("Surface before %.3f after %.3f m\n",original,pressed);
+ assert(pressed>.05f&&pressed<original-.02f&&original-pressed<.146f);
+ snow_tick(3,2,1,.016f,1);build();assert(abs(heightAt(0,0)-pressed)<.001f);
+ snow_tick(0,0,1,.016f,1);
+ assert(snow_step(.4f,.4f,0,0,1));build();
+ assert(heightAt(.4f,.4f)>.05f&&heightAt(.4f,.4f)<(verts[R*N+R+1].z+verts[(R+1)*N+R].z)*.5f-.02f);
+ assert(!snow_step(0,0,2,1,0)&&!snow_step(-4,0,0,1,0));
+ build();assert(soles[S*S/2+S/2]);snow_fade(60);assert(prints[0].strength==1);
+ snow_mode(1,1);snow_fade(46);build();assert(!soles[S*S/2+S/2]);assert(abs(heightAt(0,0)-original)<.001f);
+ snow_mode(1,-1);for(int i=0;i<760;i++)snow_tick(0,0,1,.1f,1);
+ build();assert(amount==0&&mesh.empty());
+ snow_tick(100,100,3,.1f,1);assert(snow_query(p,0)&&fabs(p[0]-100)<1);
+ {
+  int size=snow_roads("../assets/RodinaSnow.roads");assert(size==6144);
+  float road=snow_road(-267.09f,975.1f),open=snow_road(8.3f,1113.8f);
+  printf("Radar road %.2f open %.2f keep %.2f / %.2f\n",road,open,roadKeep(-267.09f,975.1f),roadKeep(8.3f,1113.8f));
+  assert(road>.95f&&open<.05f&&roadKeep(-267.09f,975.1f)<.46f&&roadKeep(8.3f,1113.8f)>.99f);
+  // A plough bank beside the asphalt, none on the asphalt itself.
+  int bx=int(round(-267.09f/step)),by=int(round(975.1f/step));float best=0;
+  for(int dj=-12;dj<=12;dj++)for(int di=-12;di<=12;di++)best=max(best,bermAt(bx+di,by+dj));
+  printf("Road bank: on asphalt %.2f, best nearby %.2f\n",bermAt(bx,by),best);
+  assert(bermAt(bx,by)==0&&best>.4f);
+  snow_roads(nullptr);
+ }
+ puts("PASS accumulation, roof, road, track, recovery, melt, streaming");
+ snow_reset();snow_tick(0,0,1,.016f,1);snow_mode(1,0);
+ while(snow_query(p,0))snow_sample(p[0],p[1],0,1,0,0);
+ build();
+ {
+   // Two long frames and a mesh publication in between the tyre samples.
+   snow_wheel(0);snow_track(-8,3,0,-1,3,0,.15f);
+   assert(liveWheel[0][0]==-8&&liveWheel[0][2]==-1);
+   job=liveJob();
+   snow_track(-1,3,0,8,3,0,.15f);
+   publish();
+   assert(liveWheel[0][0]==-1&&liveWheel[0][2]==8);
+   build();
+   for(int i=-160;i<=160;i++)assert((soles[(S/2+60)*S+S/2+i]&255)>225);
+   unsigned end=nextSeg;
+   snow_track(8,3,0,40,3,0,.15f);assert(nextSeg==end);
+   snow_wheel(-1);
+   puts("PASS continuous 16 m tyre path across two frames and teleport rejection");
+ }
+ float left=heightAt(-.8f,0),right=heightAt(.8f,0),middle=heightAt(0,0);
+ for(int j=-20;j<=20;j++)for(int i:{-1,1})snow_mark(.8f*i,j*.08f,0,.16f);
+ build();
+ printf("Tire depth L %.3f R %.3f centre %.3f m\n",left-heightAt(-.8f,0),right-heightAt(.8f,0),middle-heightAt(0,0));
+ assert(left-heightAt(-.8f,0)>.03f&&right-heightAt(.8f,0)>.03f&&abs(heightAt(0,0)-middle)<.001f);
+ for(int j=-25;j<=25;j++)assert(heightAt(.8f,j*.05f)>.05f);
+ snow_mode(1,1);snow_fade(61);snow_mode(1,0);build();assert(abs(heightAt(.8f,0)-right)<.001f);
+ {
+  // Shallow pack responds on the very first build.
+  float before=heightAt(4,.8f),sideBefore=(heightAt(4,.8f)+heightAt(4.8f,.8f))*.5f,depthBefore=relief[(1+R)*N+5+R];
+  for(int k=-8;k<8;k++)snow_wade(4,k*.3f,4,(k+1)*.3f,0,(k+8)*.3f);
+  build();
+  float fresh=heightAt(4,.8f);
+  for(int i=0;i<4;i++)snow_tick(0,0,1,.1f,1);
+  build();assert(fresh<before&&abs(fresh-heightAt(4,.8f))<.001f);
+  float after=heightAt(4,.8f),side=heightAt(4.4f,.8f);
+  printf("Furrow drift %.3f: centre %.3f -> %.3f, bank %.3f -> %.3f\n",depthBefore,before,after,sideBefore,side);
+  assert(before-after>depthBefore*.45f);
+  assert(footBank(.7f)==0&&footCut(.7f)<.4f);
+  assert(footBank(1.f)>.2f&&footCut(1.f)>.9f);
+  assert(side<=sideBefore+.001f);
+  // Feed a uniform waist-high surface through the real subdivision code.
+  int a=(R+1)*N+R+5;
+  for(int k:{a,a+1,a-1,a+N}){relief[k]=1.2f;verts[k].z=1.252f;}
+  mesh.clear();
+  stampTriangle(a,a+1,a+N,S/2+80,S/2+16,1,16);
+  stampTriangle(a,a-1,a+N,S/2+80,S/2+16,-1,16);
+  assert(heightAt(4,.8f)>.05f&&heightAt(4,.8f)<.25f);
+  assert(heightAt(4.45f,.8f)>1.3f&&heightAt(3.55f,.8f)>1.3f);
+  puts("PASS immediate waist-high furrow and bilateral banks");
+  snow_mode(1,1);snow_fade(91);snow_mode(1,0);build();assert(abs(heightAt(4,.8f)-before)<.001f);
+ }
+ {
+  // Car body over a deep drift at x=-4: the snow is cut down to the underside, not around it.
+  float dims[6]={-1,-2,-.5f,1,2,1};
+  float xf[12]={-4,0,.42f, 1,0,0, 0,1,0, 0,0,1};   // fallback underside: box bottom + 20 cm = .12 m
+  float before=heightAt(-4,0),outside=heightAt(-6.4f,0);
+  printf("Body test drift top %.3f\n",before);
+  assert(before>.2f);
+  assert(snow_body(0,dims,xf,0)==2);
+  build();
+  float after=heightAt(-4,0);
+  printf("Body cut %.3f -> %.3f, outside %.3f -> %.3f\n",before,after,outside,heightAt(-6.4f,0));
+  assert(after<.13f&&after>.11f&&abs(heightAt(-6.4f,0)-outside)<.001f);
+  // The bumper pushes a bank of snow ahead (y > 2), a lower one along the side (x < -5).
+  int front=ploughs[int(texV(2.12f))*S+int(texU(-4))]>>8,side=ploughs[int(texV(0))*S+int(texU(-5.12f))]>>8;
+  printf("Body bank front %d side %d\n",front,side);
+  assert(front>150&&side>60&&side<front);
+  // Snow under a raised body stays.
+  float high[12]={-4,0,2.f, 1,0,0, 0,1,0, 0,0,1};
+  snow_reset();snow_tick(0,0,1,.016f,1);snow_mode(1,0);
+  while(snow_query(p,0))snow_sample(p[0],p[1],0,1,0,0);
+  build();before=heightAt(-4,0);
+  snow_body(0,dims,high,0);build();assert(abs(heightAt(-4,0)-before)<.001f);
+  // Fresh snow fills the cut again.
+  snow_body(0,dims,xf,0);build();assert(heightAt(-4,0)<.13f);
+  snow_mode(1,1);snow_fade(76);snow_mode(1,0);build();assert(abs(heightAt(-4,0)-before)<.001f);
+  // A train sweeps the track bed: drift down to the ground, flat cover cleared in the mask.
+  float train[6]={-1.4f,-8,-.6f,1.4f,8,3.2f};
+  float loco[12]={8,0,.6f, 1,0,0, 0,1,0, 0,0,1};
+  unsigned red0=(mask[R*N+R+10]>>16)&255;
+  assert(snow_body(0,train,loco,1)==2);
+  assert(at(10,0).clear==1&&at(12,0).clear==0);
+  build();
+  unsigned red1=(mask[R*N+R+10]>>16)&255;
+  printf("Rail bed: top %.3f, cover mask %u -> %u\n",heightAt(8,0),red0,red1);
+  assert(heightAt(8,0)<.06f&&red1<red0*.3f);
+  snow_mode(1,1);snow_fade(91);snow_mode(1,0);build();assert(at(10,0).clear==0);
+ }
+ {
+  snow_reset();snow_tick(0,0,1,.016f,1);snow_mode(1,0);
+  while(snow_query(p,0))snow_sample(p[0],p[1],0,1,0,0);
+  build();float deep=snow_depth_at(0,0,0);assert(deep>.1f);
+  snow_blade(0,0,.07f,1,0,0,1.64f,.6f,1);build();
+  assert(snow_depth_at(0,0,0)<.04f&&snow_depth_at(0,0,4)==0);
+  assert(shove[S*S/2+S/2+37]>shove[S*S/2+S/2-37]);
+  float untouched=snow_depth_at(0,2,0);
+  snow_blade(0,2,2,1,0,0,1.64f,0,1);build();
+  assert(abs(snow_depth_at(0,2,0)-untouched)<.001f);
+  float spot=snow_depth_at(0,-2,0);
+  snow_ink(0,2,0);snow_stain(0,-2,0,1);build();
+  assert(snow_depth_at(0,2,0)<untouched-.01f&&pigment[(S/2-40)*S+S/2]>200);
+  assert(untouched-snow_depth_at(0,2,0)<.04f);
+  float loss=spot-snow_depth_at(0,-2,0);
+  printf("Thin layer %.3f m, melt %.3f m\n",spot,loss);
+  assert(spot>0&&abs(loss-min(.235f,.87f*spot))<.001f);
+  assert(untouched>.28f);
+  snow_stain(0,2,0,1);build();
+  assert(abs(untouched-snow_depth_at(0,2,0)-.235f)<.001f);
+  snow_mode(1,1);snow_fade(155);build();assert(!hasInk&&!hasBlade);
+  snow_weather(.35f);buildFlakes();size_t few=flakes.size();
+  snow_weather(2.4f);buildFlakes();assert(flakes.size()>few*2);
+  float x0=wrapNear(3+windTravel,0,34);
+  for(int i=0;i<300;i++){
+    snow_tick(.01f*i,0,1,.016f,1);
+    float x1=wrapNear(3+windTravel,px,34);
+    float dx=wrapNear(x1-x0,0,34);assert(dx>0&&dx<.055f);x0=x1;
+  }
+  snow_tick(0,0,1,.016f,1);
+  printf("PASS blade, directed bank, depth, ink, melt, weather\n");
+ }
+ {
+  // Stairs (18 cm rise, 30 cm tread) at x 10..20 and a smooth 27 degree ramp at x -20..-10:
+  // no drift triangle may bridge a stair riser, the ramp keeps its drift.
+  snow_reset();snow_tick(0,0,1,.016f,1);snow_mode(1,0);
+  auto ground=[](float x){
+    if(x>=10&&x<=20)return floorf((x-10)/.3f)*.18f;
+    if(x>=-20&&x<=-10)return (x+20)*.5f;
+    return 0.f;
+  };
+  while(snow_query(p,0)){
+    float up=p[0]>=-20&&p[0]<=-10?.894f:1.f;
+    snow_sample(p[0],p[1],ground(p[0]),up,0,0);
+  }
+  build();
+  int stairs=0,bridged=0,ramp=0;
+  for(size_t i=0;i+2<mesh.size();i+=3){
+    float lo=min({mesh[i].x,mesh[i+1].x,mesh[i+2].x}),hi=max({mesh[i].x,mesh[i+1].x,mesh[i+2].x});
+    float span=max({mesh[i].z,mesh[i+1].z,mesh[i+2].z})-min({mesh[i].z,mesh[i+1].z,mesh[i+2].z});
+    if(lo>=10.5f&&hi<=19.5f){stairs++;if(span>.13f)bridged++;}
+    if(lo>=-19&&hi<=-11)ramp++;
+  }
+  printf("Stairs triangles %d (bridging %d), ramp triangles %d\n",stairs,bridged,ramp);
+  assert(bridged==0&&ramp>100);
+ }
+ {
+  // New ray results ease in: a cell 10 cm higher rises over several rebuilds, not at once.
+  snow_reset();snow_tick(0,0,1,.016f,1);snow_mode(1,0);
+  while(snow_query(p,0))snow_sample(p[0],p[1],0,1,0,0);
+  easeSeconds=.45f;build();float a=heightAt(0,0);
+  snow_sample(0,0,.1f,1,0,0);snow_tick(0,0,1,.1f,1);build();float b=heightAt(0,0);
+  printf("Ease: %.3f -> %.3f after 0.1 s\n",a,b);
+  assert(b>a+.005f&&b<a+.08f&&stillEasing);
+  for(int i=0;i<40;i++){snow_tick(0,0,1,.1f,1);build();}
+  float c=heightAt(0,0);easeSeconds=0;build();
+  assert(!stillEasing||abs(c-heightAt(0,0))<.003f);assert(abs(c-heightAt(0,0))<.003f);
+  // Bus stop: a small roof keeps a thin layer under it, a large roof shelters its middle.
+  auto red=[](int x,int y){return int((mask[(y+R)*N+x+R]>>16)&255);};
+  snow_reset();snow_tick(0,0,1,.016f,1);snow_mode(1,0);
+  while(snow_query(p,0)){
+    bool stop=abs(p[0]-4)<1.3f&&abs(p[1])<.5f,hall=abs(p[0]+8)<4.5f&&abs(p[1])<4.5f;
+    snow_sample(p[0],p[1],0,1,stop||hall,0);
+  }
+  build();
+  printf("Shelter mask: bus stop %d, hall middle %d, hall edge %d, open %d\n",red(5,0),red(-10,0),red(-10,5),red(0,8));
+  assert(red(5,0)>120&&red(-10,0)<10&&red(0,8)==255);
+  // The stop floor known only to the rays gets a visible thin drift layer.
+  assert((verts[R*N+R+5].color>>24)>100);
+ }
+ {
+  // Two stair treads of one model: the upper edge must not be pushed out over the lower tread.
+  DWORD flat=D3DCOLOR_ARGB(255,65,150,255);
+  Tile t{};
+  t.v={{0,0,1,flat},{2,0,1,flat},{2,1,1,flat},{0,0,1,flat},{2,1,1,flat},{0,1,1,flat},
+       {0,1,.8f,flat},{2,1,.8f,flat},{2,2,.8f,flat},{0,1,.8f,flat},{2,2,.8f,flat},{0,2,.8f,flat}};
+  widen(t);
+  float upper=-1,lower=-1;
+  for(auto& v:t.v)(v.z>.9f?upper:lower)=max(v.z>.9f?upper:lower,v.y);
+  printf("Tread edges after widen: upper %.3f lower %.3f\n",upper,lower);
+  assert(upper<1.06f&&lower>2.1f);
+ }
+ {
+  // Background build: same mesh as the synchronous one, published after finishJob.
+  build();size_t sync=mesh.size();unsigned b=builds;
+  ++changes;assert(startJob());finishJob();
+  printf("Worker build %zu vs sync %zu verts, %.2f ms\n",drawnSize,sync,buildMs);
+  assert(builds==b+1&&drawnSize==sync);
+ }
+ {
+  // Snowy foliage: DXT1 blocks keep their mode, transparent texels stay transparent, colours brighten.
+  auto mode=[](const uint8_t* b){return (b[0]|b[1]<<8)>(b[2]|b[3]<<8);};
+  uint8_t three[8]={0xe0,0x07,0x00,0x21,0xe4,0x1b,0xe4,0xff};   // c0 < c1: 3 colours + transparent (index 3)
+  uint8_t four[8]={0x00,0x21,0xe0,0x07,0x1b,0xe4,0x1b,0xe4};
+  uint8_t a3[8],a4[8];memcpy(a3,three,8);memcpy(a4,four,8);
+  for(int k=0;k<40;k++){tintBlockDXT1(a3,k,0,1);tintBlockDXT1(a4,k,0,1);
+    assert(!mode(a3)&&mode(a4));
+    uint32_t i0=three[4]|three[5]<<8|three[6]<<16|uint32_t(three[7])<<24,i1=a3[4]|a3[5]<<8|a3[6]<<16|uint32_t(a3[7])<<24;
+    for(int t=0;t<16;t++)assert((((i0>>(2*t))&3)==3)==(((i1>>(2*t))&3)==3));
+    memcpy(a3,three,8);memcpy(a4,four,8);}
+  float r=.1f,g=.35f,b=.1f;tintRGB(r,g,b,1);assert(r>.6f&&g>.6f&&b>.6f);
+  for(int k=0;k<40;k++){
+    uint8_t hedge[8]={0xe0,0xff,0xe0,0x07,0,0,0,0};
+    tintBlockDXT1(hedge,k,0,1,true);
+    for(int j:{0,2}){
+      int c=hedge[j]+256*hedge[j+1];
+      assert((c&31)*2>((c>>5)&63)&&((c>>5)&63)>2*(c>>11));
+    }
+  }
+  puts("PASS tree tint blocks and cold hedge highlights");
+ }
+ Tile grass{};grass.id=20;grass.r=200;grass.hx=grass.hy=100;resident[20]=1;
+ DWORD green=D3DCOLOR_ARGB(255,255,150,255);
+ grass.v={{-100,-100,.042f,green},{100,-100,.042f,green},{100,100,.042f,green},
+          {-100,-100,.042f,green},{100,100,.042f,green},{-100,100,.042f,green}};
+ tiles.push_back(grass);regroup();cacheX=1000000;build();
+ {
+   snow_track(26.5f,0,0,27.5f,0,0,.16f);
+   snow_step(27,2,0,1,0);
+   snow_wade(26.5f,4,27.5f,4,0,0);
+   snow_track(32,0,0,33,0,0,.16f);
+   float dims[]={-1,-2,-.5f,1,2,1},xf[]={27,8,.42f,1,0,0,0,1,0,0,0,1};
+   snow_body(0,dims,xf,0);
+   auto at27=[](int y){return (S/2+y*20)*S+S/2+540;};
+   auto check=[&](int metres,bool detailed,bool showDistant){
+     snow_track_distance(float(metres));build();
+     assert(builtTrackDistance==metres);
+     assert(bool(soles[at27(0)]&255)==detailed);
+     assert(bool(soles[at27(2)]>>8)==detailed);
+     assert(bool(ploughs[at27(4)]&255)==detailed);
+     assert((ceilings[at27(8)]!=65535)==detailed);
+     assert(bool(soles[at27(0)+110]&255)==showDistant);
+   };
+   check(30,true,false);check(25,false,false);check(36,true,true);check(30,true,false);
+   puts("PASS track distance 25/30/36 m: feet, furrows, tyres and vehicle body");
+ }
+ snow_distance(140);build();float extended=heightAt(96,0);
+ assert(extended>.06f);
+ snow_distance(60);build();assert(relief[R*N+R+120]==0);
+ snow_distance(116);build();
+ printf("Drift at 96m, extended range %.3f m\n",extended);
+ float farBank=heightAt(60,0);assert(farBank>.09f);
+ snow_tick(58,0,1,.016f,1);build();float nearBank=heightAt(60,0);
+ printf("Drift at 60m %.4f vs 2m %.4f\n",farBank,nearBank);assert(abs(farBank-nearBank)<.001f);
+ // Tyre tracks on ground the rays have not sampled yet (baked map only) show in the next build.
+ assert(!known(at(70,0),70,0));
+ snow_track(55,0,0,57,0,0,.16f);build();
+ printf("Track on baked ground %d\n",soles[int(texV(0))*S+int(texU(56))]&255);
+ assert((soles[int(texV(0))*S+int(texU(56))]&255)>100);
+ tiles.clear();snow_reset();snow_tick(0,0,1,.016f,1);snow_mode(1,0);
+ while(snow_query(p,0))snow_sample(p[0],p[1],0,1,0,0);
+ auto d=Direct3DCreate9(D3D_SDK_VERSION);if(!d){puts("SKIP D3D9");return 0;}
+ HWND h=CreateWindowA("STATIC","SnowTest",WS_POPUP,0,0,400,300,NULL,NULL,GetModuleHandle(NULL),NULL);
+ D3DPRESENT_PARAMETERS pp{};pp.Windowed=TRUE;pp.hDeviceWindow=h;pp.SwapEffect=D3DSWAPEFFECT_DISCARD;
+ pp.EnableAutoDepthStencil=TRUE;pp.AutoDepthStencilFormat=D3DFMT_D24S8;
+ IDirect3DDevice9* dev=nullptr;
+ for(auto t:{D3DDEVTYPE_HAL,D3DDEVTYPE_NULLREF}){
+ if(SUCCEEDED(d->CreateDevice(0,t,h,D3DCREATE_SOFTWARE_VERTEXPROCESSING,&pp,&dev))){
+ D3DMATRIX proj{};proj._11=proj._22=proj._33=proj._34=1;proj._43=-.1f;dev->SetTransform(D3DTS_PROJECTION,&proj);
+  D3DMATRIX view{};view._11=view._22=view._44=1;view._33=-1;view._43=6;
+ dev->SetTransform(D3DTS_VIEW,&view);
+ dev->SetRenderState(D3DRS_ZWRITEENABLE,TRUE);
+ dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1,0);
+ int n=snow_draw(dev);DWORD z=0;dev->GetRenderState(D3DRS_ZWRITEENABLE,&z);
+ printf("D3D9 type %d result %d state %lu\n",t,n,z);assert(n>0&&z==1);
+  if(t==D3DDEVTYPE_HAL){
+ auto readCenter=[&](){
+ IDirect3DSurface9 *rt=nullptr,*cpu=nullptr;
+ assert(SUCCEEDED(dev->GetRenderTarget(0,&rt)));D3DSURFACE_DESC desc{};rt->GetDesc(&desc);
+ assert(SUCCEEDED(dev->CreateOffscreenPlainSurface(desc.Width,desc.Height,desc.Format,D3DPOOL_SYSTEMMEM,&cpu,nullptr)));
+ assert(SUCCEEDED(dev->GetRenderTargetData(rt,cpu)));D3DLOCKED_RECT lock{};
+ assert(SUCCEEDED(cpu->LockRect(&lock,nullptr,D3DLOCK_READONLY)));
+ DWORD color=((DWORD*)((BYTE*)lock.pBits+desc.Height/2*lock.Pitch))[desc.Width/2]&0xffffff;
+ cpu->UnlockRect();cpu->Release();rt->Release();return color;
+ };
+ {
+  // Tint a real managed DXT1 texture and give its data back.
+  IDirect3DTexture9* tx=nullptr;assert(SUCCEEDED(dev->CreateTexture(16,16,0,0,D3DFMT_DXT1,D3DPOOL_MANAGED,&tx,nullptr)));
+  D3DLOCKED_RECT lr{};DWORD lv=tx->GetLevelCount();
+  for(DWORD l=0;l<lv;l++){tx->LockRect(l,&lr,nullptr,0);memset(lr.pBits,0x5a,lr.Pitch*max(1u,(16u>>l)/4));tx->UnlockRect(l);}
+  TreeTex t;t.tex=tx;assert(tintTexture(t,.9f)&&t.orig.size()==lv);
+  tx->LockRect(0,&lr,nullptr,D3DLOCK_READONLY);bool changed=memcmp(lr.pBits,t.orig[0].data(),t.orig[0].size())!=0;tx->UnlockRect(0);
+  assert(changed&&currentSig(t)==t.sig);
+  assert(tintTexture(t,0));
+  tx->LockRect(0,&lr,nullptr,D3DLOCK_READONLY);bool back=!memcmp(lr.pBits,t.orig[0].data(),t.orig[0].size());tx->UnlockRect(0);
+  assert(back);tx->Release();puts("PASS tree texture tint and restore");
+ }
+ DWORD lit=readCenter();
+ {
+   dev->SetRenderState(D3DRS_FOGCOLOR,0xffffbb55);
+   snow_mode(1,1);snow_weather(2.35f);
+   view._43=160;dev->SetTransform(D3DTS_VIEW,&view);
+   auto fogPixel=[&](float distance){
+     dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1-.1f/distance,0);
+     assert(SUCCEEDED(dev->BeginScene()));
+     assert(renderSnow(dev,true)>=0);
+     assert(SUCCEEDED(dev->EndScene()));
+     return int(readCenter()&255);
+   };
+   int nearB=fogPixel(4),midB=fogPixel(50),farB=fogPixel(120);
+   printf("Blizzard blue at 4/50/120 m: %d %d %d\n",nearB,midB,farB);
+   assert(nearB<midB&&midB<farB);
+   DWORD fogRGB=readCenter();
+   printf("Blizzard against warm game fog: %06lx\n",fogRGB);
+   assert((fogRGB>>16)<((fogRGB>>8)&255)&&((fogRGB>>8)&255)<farB);
+   dev->SetRenderState(D3DRS_FOGCOLOR,0);
+   view._43=6;dev->SetTransform(D3DTS_VIEW,&view);
+   snow_mode(1,0);snow_weather(1);
+ }
+ assert(snow_step(0,0,0,1,0));build();
+ dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1,0);
+ assert(SUCCEEDED(dev->BeginScene()));
+ assert(renderSnow(dev,true)>0);
+ assert(SUCCEEDED(dev->EndScene()));
+ DWORD printColor=readCenter();
+ printf("foot %06lx vs fresh %06lx\n",printColor,lit);assert(printColor&&printColor<lit);
+ assert(SUCCEEDED(dev->BeginScene()));
+ D3DRECT chat{195,145,205,155};
+ dev->Clear(1,&chat,D3DCLEAR_TARGET,0xffabcdef,1,0);
+ dev->EndScene();assert(readCenter()==0xabcdef);
+ dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,.1f,0);
+ snow_draw(dev);DWORD blocked=readCenter();
+ printf("snow RGB %06lx occluded RGB %06lx\n",lit,blocked);
+  if(!lit||blocked)return 7;
+ // A fine pen stroke on a thin, otherwise invisible drift mesh.
+ snow_mode(.34f,0);snow_ink(0,0,0);build();
+ dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1,0);
+ assert(snow_draw(dev)>0);
+ DWORD inkPixel=readCenter();
+ printf("Yellow stroke on flat snow %06lx\n",inkPixel);
+ assert((inkPixel>>16)>(inkPixel&255)+20);
+ // Isolate one flat road triangle at 200 m, with an unloaded parent and loaded LOD.
+ snow_reset();snow_tick(0,0,0,.016f,1);snow_mode(1,0);
+ Tile road{};road.id=42;road.parent=41;road.r=80;
+ DWORD roadColor=D3DCOLOR_ARGB(255,65,150,255);
+ road.v={{-50,-50,0,roadColor},{50,-50,0,roadColor},{0,50,0,roadColor}};
+ tiles.push_back(road);regroup();resident[42]=1;
+ view._43=200;dev->SetTransform(D3DTS_VIEW,&view);
+ auto roadPixel=[&](DWORD bg){
+   dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,bg,1,0);
+   snow_draw(dev);return readCenter();
+ };
+ DWORD dark=roadPixel(0xff000000),bright=roadPixel(0xffffffff);
+ printf("200m road over black %06lx white %06lx\n",dark,bright);
+ assert((dark&255)>90&&(bright&255)-(dark&255)<6&&(bright&255)<195);
+ resident[41]=1;assert(!roadPixel(0xff000000));resident[41]=0;
+ view._43=1600;dev->SetTransform(D3DTS_VIEW,&view);assert(!roadPixel(0xff000000));
+ // Slanted ground at large world coordinates, depth written by the fixed pipeline.
+ Tile saved=tiles[0];D3DMATRIX top=view;
+ auto &field=tiles[0];field.x=2700;field.y=3200;field.z=0;
+ V turf[3]={{2650,3150,0,0xff00ff00},{2750,3150,0,0xff00ff00},{2700,3250,0,0xff00ff00}};
+ for(int k=0;k<3;k++){field.v[k]=turf[k];field.v[k].z=.042f;field.v[k].color=green;}
+ field.hx=field.hy=60;field.hz=1;regroup();
+ view._22=.6f;view._23=.8f;view._32=.8f;view._33=-.6f;
+ view._41=-2700;view._42=-3200*.6f;
+ dev->SetFVF(D3DFVF_XYZ|D3DFVF_DIFFUSE);dev->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE);
+ dev->SetRenderState(D3DRS_LIGHTING,0);dev->SetRenderState(D3DRS_ZENABLE,1);
+ int leaks=0;
+ for(int k=0;k<32;k++){
+   view._43=100.f+5*k-3200*.8f;
+   dev->SetTransform(D3DTS_VIEW,&view);
+   dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1,0);
+   assert(SUCCEEDED(dev->BeginScene()));
+   assert(SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST,1,turf,sizeof(V))));
+   dev->EndScene();assert(readCenter()==0x00ff00);
+   assert(snow_draw(dev)>0);DWORD rgb=readCenter();
+   if((rgb&255)<75||((rgb>>8)&255)>220)leaks++;
+ }
+ printf("Grass depth leaks %d / 32\n",leaks);assert(leaks==0);
+ tiles[0]=saved;regroup();view=top;
+ view._43=24;dev->SetTransform(D3DTS_VIEW,&view);
+ for(auto &v:tiles[0].v){v.color=D3DCOLOR_ARGB(255,140,150,255);v.z=5;}
+ tiles[0].z=5;regroup();
+ DWORD roofLit=roadPixel(0xff000000);assert(roofLit);
+ while(snow_query(p,0))snow_sample(p[0],p[1],0,1,1,0);build();
+ DWORD roofShelter=roadPixel(0xff000000);
+ printf("Roof above empty / sheltered ground %06lx / %06lx\n",roofLit,roofShelter);
+ assert(roofLit==roofShelter);
+ int loaded=snow_load("../assets/RodinaSnow.bin");assert(loaded>1000000);
+ snow_reset();snow_tick(-1611.4f,-450.57f,53,.016f,1);snow_mode(1,0);
+ view._41=1611.4f;view._42=450.57f;view._43=130;
+ dev->SetTransform(D3DTS_VIEW,&view);
+ dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1,0);
+ static unsigned ids[30000];int num=0;
+ auto flags=snow_models(-1611.4f,-450.57f,130,ids,&num);assert(num>0);
+ assert(snow_draw(dev)==0&&readCenter()==0);
+ for(int i=0;i<num;i++)flags[ids[i]]=1;
+ printf("Nearby models %d\n",num);
+ int world=snow_draw(dev);auto centerColor=readCenter();
+ printf("World triangles %d, submitted %d, at location %06lx\n",loaded,world,centerColor);
+ if(world<=0||!centerColor)return 8;
+ IDirect3DSurface9 *rt=nullptr,*cpu=nullptr;
+ dev->GetRenderTarget(0,&rt);D3DSURFACE_DESC desc{};rt->GetDesc(&desc);
+ dev->CreateOffscreenPlainSurface(desc.Width,desc.Height,desc.Format,D3DPOOL_SYSTEMMEM,&cpu,nullptr);
+ dev->GetRenderTargetData(rt,cpu);D3DLOCKED_RECT lock{};
+ cpu->LockRect(&lock,nullptr,D3DLOCK_READONLY);
+ int litFar=0,farN=0;FILE* fp=nullptr;fopen_s(&fp,"test.rgb","wb");
+ printf("resolution %u %u\n",desc.Width,desc.Height);
+ for(UINT j=0;j<desc.Height;j++)for(UINT i=0;i<desc.Width;i++){
+ DWORD rgb=((DWORD*)((BYTE*)lock.pBits+j*lock.Pitch))[i];
+ if(abs(int(i)-int(desc.Width/2))>int(desc.Width*.2f)){farN++;litFar+=!!(rgb&0xffffff);}
+ if(fp)fwrite(&rgb,1,3,fp);
+ }
+ if(fp)fclose(fp);printf("Distant pixels %d / %d\n",litFar,farN);
+ cpu->UnlockRect();cpu->Release();rt->Release();if(litFar<farN*.85)return 9;
+ }
+ snow_release();dev->Release();break;
+ }}
+ if(!dev)puts("SKIP D3D9 device unavailable");
+ DestroyWindow(h);d->Release();
+}
+
+
+
+
