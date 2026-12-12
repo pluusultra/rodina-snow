@@ -27,6 +27,9 @@ constexpr int PRINTS=1024;
 Print prints[PRINTS]{};
 thread_local Print* printView=prints;
 unsigned nextPrint;
+struct FreshStep {Print print; unsigned serial;};
+FreshStep freshSteps[4]{};
+unsigned freshCount=0,bakedPrint=0;
 // Wheel tracks are short capsules from one frame's wheel position to the next.
 struct Seg {float x0,y0,z0,x1,y1,z1,radius,strength;};
 constexpr int SEGS=16384;
@@ -201,7 +204,7 @@ API void snow_reset(){
  oldestContact=queuedContact=trackDelay=0;
  resetParticles();depthReady=false;fx=LocalEffects{};bladeCursor=inkCursor=0;
  memset(liveWheel,0,sizeof liveWheel);memset(wheelTime,0,sizeof wheelTime);for(auto& run:wheelRun)++run;wheelIndex=-1;weather=1;windTravel=0;for(auto& s:stains)s={};nextStain=0;
- cacheX=1000000;for(auto& t:segs)t={};nextSeg=0;for(auto& w:wades)w={};nextWade=0;for(auto& b:bodies)b={};nextBody=0;for(auto& p:prints)p={};nextPrint=0;amount=rate=seconds=0;for(auto& e:easeRing)e=Ease{};stillEasing=false;cursor=refresh=valid=frame=0;
+ cacheX=1000000;for(auto& t:segs)t={};nextSeg=0;for(auto& w:wades)w={};nextWade=0;for(auto& b:bodies)b={};nextBody=0;for(auto& p:prints)p={};nextPrint=freshCount=bakedPrint=0;amount=rate=seconds=0;for(auto& e:easeRing)e=Ease{};stillEasing=false;cursor=refresh=valid=frame=0;
  builtFrame=builds=0;++changes;builtAmount=-1;
  if(order.empty())prepare();
 }
@@ -526,7 +529,17 @@ bool roadside[N*N];
 // Height difference two cells may have and still be one continuous surface: a little noise
 // plus what their own slope explains over a (diagonal) cell. More than that is a step, a curb
 // or a stair riser: the drift sheet must not be stretched across it.
-float stepLimit(int a,int b){return max((roadside[a]||roadside[b])?.29f:.12f,.12f+1.14f*max(slopeTan[a],slopeTan[b]));}
+float stepLimit(int a,int b){
+ float limit=max((roadside[a]||roadside[b])?.29f:.12f,.12f+1.14f*max(slopeTan[a],slopeTan[b]));
+ float rise=abs(groundZ[a]-groundZ[b]);
+ if(rise<=limit||rise>.30f)return limit;
+ // A single curb has a flat landing on both sides. Never extend this
+ // allowance along a staircase, or over an unknown part of the map.
+ int d=b-a,l=a-d,r=b+d;
+ if(l<0||r<0||l>=N*N||r>=N*N||abs(l%N-a%N)>1||abs(r%N-b%N)>1)return limit;
+ if(good[l]&&good[r]&&abs(groundZ[l]-groundZ[a])<.075f&&abs(groundZ[r]-groundZ[b])<.075f)return .30f;
+ return limit;
+}
 bool broken(int a,int b){return abs(groundZ[a]-groundZ[b])>stepLimit(a,b);}
 bool usable(int i,int j,int k){
  if(!good[i]||!good[j]||!good[k])return false;
@@ -1094,6 +1107,11 @@ API int snow_step(float x,float y,float z,float dx,float dy){
  prints[nextPrint++%PRINTS]={x,y,z,dx,dy,1};++changes;
  return 1;
 }
+static bool playerStep(float x,float y,float z,float dx,float dy){
+ if(!snow_step(x,y,z,dx,dy))return false;
+ freshSteps[freshCount++%4]={prints[(nextPrint-1)%PRINTS],nextPrint};
+ contact();return true;
+}
 static bool refine[N*N],bodyRefine[N*N];
 static bool solesUsed=true,solesChanged=true;
 // Lowest vehicle underside over each footprint texel, 1 cm steps relative to the build's pz-30.
@@ -1351,7 +1369,24 @@ static void prepareSurface(){
      s={x,y,g.z,local&&hit.cover==0?0.f:g.cover,local?hit.track:0.f,frame,true};
      s.up=g.up;s.clear=local?hit.clear:0.f;s.roof=local&&hit.roof;s.baked=true;s.field=g.field;
    }else{s=local?hit:Cell{};s.baked=false;}
+   // A wall or eave can suppress baked exposure even when the local ray
+   // actually found an open lawn. Keep nearby grass covered up to the wall.
+   if(local&&s.baked&&!hit.roof&&hit.up>.9f&&s.field>=.8f)
+     s.cover=max(s.cover,hit.cover*.84f);
    if(s.cover>0)s.cover*=roadKeep(x*step,y*step);
+ }
+}
+// Fill a single missing sample only when surrounded on all four sides.
+static void closePinholes(){
+ for(int j=1;j<N-1;j++)for(int i=1;i<N-1;i++){
+   int k=j*N+i;
+   if(surface[k].hit)continue;
+   auto& a=surface[k-1];auto& b=surface[k+1];auto& c=surface[k-N];auto& d=surface[k+N];
+   if(!a.hit||!b.hit||!c.hit||!d.hit||a.roof||b.roof||c.roof||d.roof)continue;
+   if(max({a.z,b.z,c.z,d.z})-min({a.z,b.z,c.z,d.z})>.24f)continue;
+   auto& s=surface[k];s={cx+i-R,cy+j-R,(a.z+b.z+c.z+d.z)*.25f,
+     (a.cover+b.cover+c.cover+d.cover)*.25f,0,frame,true};
+   s.field=(a.field+b.field+c.field+d.field)*.25f;
  }
 }
 // Rasterise the vehicle bodies into the ceiling map; refine the quads where a body cuts the drift.
@@ -1506,7 +1541,7 @@ static void ease(){
 }
 static float bankHeight(float h){return h<1?h:1+.72f*(1-expf(-(h-1)/.72f));}
 static void drifts(){
- prepareSurface();footprints();
+ prepareSurface();closePinholes();footprints();
  mesh.clear();valid=0;maxDepth=0;
  // Depth grows once the ground is white: a thin layer first, drifts from about 40%.
  float snow=smooth((amount-.38f)/.62f);
@@ -1577,8 +1612,8 @@ static void drifts(){
    // cover below the drift: keep a thin layer there instead of fading it out at the edges.
    float thin=!c.baked&&(c.cover>0||c.roof)?.92f*smooth(amount*8):0.f;
    float alpha=fade*max(edge?0.f:smooth(depth/.025f),thin)*(1-wear);
-   if(edge){depth=min(depth*.35f,.075f);alpha=fade*smooth(depth/.025f)*(1-wear);}
-   if(c.roof&&!c.baked&&c.field>.9f)alpha=max(alpha,.9f*fade*smooth(amount*3));
+   if(edge){depth=min(depth*.58f,.24f);alpha=fade*max(thin,smooth(depth/.025f))*(1-wear);}
+   if(!c.baked&&c.field>.9f)alpha=max(alpha,fade*smooth(amount*2));
    if(thin>0)depth=max(depth,.012f);
    relief[id]=depth;
    verts[id]={wx,wy,c.z+.052f+depth,D3DCOLOR_ARGB(int(alpha*255),230,150,255)};
@@ -1602,7 +1637,7 @@ static void drifts(){
      if(good[u+off]&&good[v+off]&&!broken(u,u+off)&&!broken(v,v+off))return;
      V A=verts[u],B=verts[v],C=A,D=B;
      C.z=groundZ[u]+.01f;D.z=groundZ[v]+.01f;
-     C.color&=0x00ffffff;D.color&=0x00ffffff;
+     // Opaque base closes the vertical lip where the ground has no baked layer.
      mesh.insert(mesh.end(),{A,B,C,C,B,D});
    };
    if(good[a]&&good[b]&&good[c]&&good[d]&&!broken(a,b)&&!broken(a,c)&&!broken(b,d)&&!broken(c,d)&&max({relief[a],relief[b],relief[c],relief[d]})>.022f){
@@ -1648,7 +1683,7 @@ static float buildMs=0,renderMs=0,peakBuildMs=0,renderPeak=0,chunkPeak=0,uploadP
 // ---------------------------------------------------------------- background rebuild
 // The game thread copies the inputs (about 2 MB), the worker builds the mesh, the footprint
 // and mask textures; the game thread uploads them on a later frame. The game never waits.
-struct Job {unsigned run[4]{};float tips[4][2]{};float scale=2,distance=140,tracks=TRACK_DEFAULT;int cx=0,cy=0;float px=0,py=0,pz=0,amount=0,seconds=0;unsigned frame=0,changes=0;};
+struct Job {unsigned printEnd=0;unsigned run[4]{};float tips[4][2]{};float scale=2,distance=140,tracks=TRACK_DEFAULT;int cx=0,cy=0;float px=0,py=0,pz=0,amount=0,seconds=0;unsigned frame=0,changes=0;};
 static Cell gridSnap[N*N];
 static Print printSnap[PRINTS];
 static Seg segSnap[SEGS];
@@ -1681,7 +1716,7 @@ static Job liveJob(){
  for(int i=0;i<4;i++){
    j.run[i]=wheelRun[i];j.tips[i][0]=liveWheel[i][2];j.tips[i][1]=liveWheel[i][3];
  }
- j.scale=depthScale;j.distance=driftDistance;j.tracks=trackDistance;j.cx=cx;j.cy=cy;j.px=px;j.py=py;j.pz=pz;j.amount=amount;j.seconds=seconds;j.frame=frame;j.changes=changes;return j;}
+ j.printEnd=nextPrint;j.scale=depthScale;j.distance=driftDistance;j.tracks=trackDistance;j.cx=cx;j.cy=cy;j.px=px;j.py=py;j.pz=pz;j.amount=amount;j.seconds=seconds;j.frame=frame;j.changes=changes;return j;}
 static void publish(){
  // Bridge all motion since this exact snapshot, including movement during the build.
  for(int i=0;i<4;i++)if(job.run[i]==wheelRun[i]){
@@ -1689,7 +1724,7 @@ static void publish(){
  }
  memcpy(published,sampling,sizeof sampling);sampleX=job.cx;sampleY=job.cy;depthReady=true;
  if(queuedContact){trackDelay=float(clockMs()-queuedContact);queuedContact=0;}
- ++builds;builtChanges=job.changes;builtFrame=job.frame;builtAmount=job.amount;
+ bakedPrint=job.printEnd;++builds;builtChanges=job.changes;builtFrame=job.frame;builtAmount=job.amount;
  builtTrackDistance=job.tracks;builtCx=job.cx;builtCy=job.cy;builtPz=job.pz;drawnSize=terrainSize;
 }
 static bool startJob(){
@@ -2118,6 +2153,16 @@ static IDirect3DStateBlock9* saved=nullptr;
 static IDirect3DDevice9* current=nullptr;
 static unsigned uploadedBuild=0,roadUploaded=0;
 static bool feetEmpty=false;
+// Reset only invalidates default-pool resources. Keep managed terrain and foliage.
+static void lostDevice(){
+ finishJob();
+ if(saved)saved->Release();saved=nullptr;
+ if(tex)tex->Release();tex=nullptr;
+ if(feet)feet->Release();feet=nullptr;
+ if(driftVB)driftVB->Release();driftVB=nullptr;
+ if(dynVB)dynVB->Release();dynVB=nullptr;
+ driftCapacity=dynCapacity=uploadedBuild=dynUploaded=0;
+}
 API void snow_release(){
  // Give the trees their own textures back (needs no device: managed textures).
  if(!treeTex.empty())treeUpdate(0,-1);
@@ -2137,7 +2182,7 @@ API int snow_stats(int* calls,int* buffers,int* rebuilds){
 static bool fillChunk(IDirect3DDevice9* dev,Chunk& ch){
  if(ch.vb)return true;
  if(!ch.verts||ch.verts>2000000)return false;
- if(FAILED(dev->CreateVertexBuffer(ch.verts*sizeof(V),D3DUSAGE_WRITEONLY,0,D3DPOOL_DEFAULT,&ch.vb,nullptr))){ch.vb=nullptr;return false;}
+ if(FAILED(dev->CreateVertexBuffer(ch.verts*sizeof(V),D3DUSAGE_WRITEONLY,0,D3DPOOL_MANAGED,&ch.vb,nullptr))){ch.vb=nullptr;return false;}
  void* p=nullptr;
  if(FAILED(ch.vb->Lock(0,0,&p,0))){ch.vb->Release();ch.vb=nullptr;return false;}
  for(int k=ch.first;k<ch.first+ch.count;k++)memcpy((V*)p+tiles[k].first,tiles[k].v.data(),tiles[k].v.size()*sizeof(V));
@@ -2193,7 +2238,7 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
    if(wantJob&&!startJob())build();
    return 0;
  }
- if(current!=dev){snow_release();current=dev;}
+ if(current!=dev){if(current)snow_release();current=dev;}
  if(!saved&&FAILED(dev->CreateStateBlock(D3DSBT_ALL,&saved))){saved=nullptr;return -4;}
  if(FAILED(saved->Capture()))return -4;
  DWORD fogOn=0,fogTable=0,fogVertex=0,fogColor=0;float fogStart=0,fogEnd=0;
@@ -2325,6 +2370,15 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
  dev->SetPixelShaderConstantF(28,active[0],4);
  dev->SetPixelShaderConstantF(32,wheelZ,1);
  dev->SetPixelShaderConstantF(33,winter,1);
+ float pending[6][4]={};int nSteps=0;
+ for(unsigned i=0;i<min(4u,freshCount);++i){
+   auto& f=freshSteps[i];if(f.serial<=bakedPrint)continue;
+   auto& p=f.print;auto& q=pending[nSteps];
+   q[0]=p.x;q[1]=p.y;q[2]=p.dx;q[3]=p.dy;
+   pending[4][nSteps++]=p.z;
+ }
+ pending[5][0]=float(nSteps);
+ dev->SetPixelShaderConstantF(36,pending[0],6);
  {
    // The 16 nearest yellow spots.
    float sc[16][4]={};int used=0;

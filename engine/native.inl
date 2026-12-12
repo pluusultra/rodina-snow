@@ -154,6 +154,39 @@ void sample(Vec p){
 }
 
 float density(Vec p){return .94f+.17f*sinf(p.x*.37f+p.y*.23f)+.12f*cosf(p.y*.51f-p.x*.14f);}
+bool footEvents=false;
+bool plant(Vec ankle,Vec tip,Vec pos,Vec forward){
+    Vec axis=tip-ankle;
+    if(axis.length()<.035f||axis.length()>.4f)axis=forward;
+    float len=axis.length();
+    if(!(len>.01f)||!isfinite(len)||!isfinite(ankle.z)||!((ankle-pos).length()<1.3f)||abs(ankle.z-pos.z)>1.65f)return false;
+    Vec dir=axis*(1/len),center=ankle+dir*.065f;
+    if(!playerStep(center.x,center.y,ankle.z-.09f,dir.x,dir.y))return false;
+    ++steps;return true;
+}
+using Landed=void(__thiscall*)(BYTE*,bool,unsigned char);
+void __fastcall landed(BYTE* ped,void*,bool left,unsigned char sound){
+    reinterpret_cast<Landed>(0x5E5380)(ped,left,sound);
+    if(!enabled||!footEvents||!cover||ped!=reinterpret_cast<BYTE*(__cdecl*)(int)>(0x56E210)(-1)
+       ||!matrix(ped)||!field<void*>(ped,0x18)||global<int>(0xB72914))return;
+    auto bone=reinterpret_cast<void(__thiscall*)(BYTE*,Vec&,unsigned,bool)>(0x5E4280);
+    Vec ankle{},tip{};
+    bone(ped,ankle,left?43:53,true);bone(ped,tip,left?44:54,false);
+    plant(ankle,tip,matrix(ped)->p,matrix(ped)->f);
+}
+bool installFootEvents(){
+    BYTE* sites[]={(BYTE*)0x5E5E64,(BYTE*)0x5E5EB5};
+    for(auto site:sites)if(*site!=0xE8||site+5+field<int32_t>(site,1)!=(BYTE*)0x5E5380)return false;
+    DWORD old;
+    if(!VirtualProtect(sites[0],0x56,PAGE_EXECUTE_READWRITE,&old))return false;
+    for(auto site:sites){
+        DWORD rel=DWORD(uintptr_t(landed)-uintptr_t(site+5));
+        memcpy(site+1,&rel,4);
+    }
+    VirtualProtect(sites[0],0x56,old,&old);
+    FlushInstructionCache(GetCurrentProcess(),sites[0],0x56);
+    return true;
+}
 void walk(BYTE* e,Vec p,bool own,float dt){
     if(!(field<BYTE>(e,0x46C)&1)||(field<BYTE>(e,0x46D)&1)){trails.erase(e);return;}
     auto& t=trails[e];t.seen=ticks;
@@ -176,7 +209,8 @@ void walk(BYTE* e,Vec p,bool own,float dt){
     Vec dir=delta*(1/d);
     while(t.left<=d){
         Vec a=t.p+dir*t.left+Vec{-dir.y,dir.x,0}*(t.side*.115f);
-        steps+=snow_step(a.x,a.y,p.z-1,dir.x,dir.y);
+        if(!own)steps+=snow_step(a.x,a.y,p.z-1,dir.x,dir.y);
+        else if(!footEvents)steps+=playerStep(a.x,a.y,p.z-1,dir.x,dir.y);
         t.side=-t.side;t.left+=.78f;
     }
     Vec f=p-t.furrow;float len=f.length();
@@ -375,9 +409,10 @@ IDirect3DDevice9* update(){
     if(player&&matrix(player))playerPos=matrix(player)->p;
     if(!enabled)return nullptr;
     auto device=global<IDirect3DDevice9*>(0xC97C28);
-    if(!device||!player||!matrix(player)||global<int>(0xB72914)||global<BYTE>(0xB7CB48)||global<BYTE>(0xB7CB49)){
+    if(!device||!player||!matrix(player)||global<int>(0xB72914)){
         pause();return nullptr;
     }
+    if(global<BYTE>(0xB7CB48)||global<BYTE>(0xB7CB49))return device;
     Vec p=playerPos;
     float hour=global<BYTE>(0xB70153)+global<BYTE>(0xB70152)/60.f;
     cover=snow_tick(p.x,p.y,p.z,dt,.44f+.56f*sat(min(hour-5,21-hour)*.5f));
@@ -401,7 +436,7 @@ constexpr uintptr_t lostSites[]={0x7F795B,0x7F7A77,0x7F817D,0x7F831D,0x7F8688,0x
     0x7F8B4A,0x7F8C60,0x7F9213,0x7F932F,0x7F9706,0x7F9A0C,0x7F9B39};
 template<size_t I> struct Lost {
     inline static Effects previous=nullptr;
-    static void __cdecl callback(){activeDevice=nullptr;snow_release();previous();}
+    static void __cdecl callback(){activeDevice=nullptr;lostDevice();previous();}
     static bool attach(){
         BYTE* site=(BYTE*)lostSites[I];
         if(*site!=0xE8)return false;
@@ -421,6 +456,8 @@ namespace {
 IDirect3DDevice9* nativeFrame(){
     static const bool ready=winter::installLost(make_index_sequence<size(winter::lostSites)>{});
     if(!ready)return nullptr;
+    static const bool hooked=winter::installFootEvents();
+    winter::footEvents=hooked;
     return winter::update();
 }
 }

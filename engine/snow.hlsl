@@ -26,6 +26,9 @@ float4 stain[16] : register(c12); // yellow spots: x, y, z, amount 0..1
 float4 tyreNow[4] : register(c28);
 float4 tyreHeight : register(c32);
 float4 winter : register(c33); // wind, time, stream texture, daylight
+float4 freshStep[4] : register(c36);
+float4 stepZ : register(c40);
+float4 stepCount : register(c41);
 struct OUT {float4 p:POSITION;float3 w:TEXCOORD0;float4 m:TEXCOORD1;float d:TEXCOORD2;};
 OUT vertex(float4 p:POSITION,float4 attr:COLOR0){
  OUT o;
@@ -129,9 +132,21 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  float thin=lerp(.5,1,smoothstep(.04,.5,s));
  float packed=lerp(1,.94-.38*slush,asphalt)*(1-.12*walk*fine);
  float alpha=wear*cover*thin*m.a*packed*lerp(.78,1,rock);
- // Grass beneath bridges stays lightly dusted even in the centre of the shadow.
+ // Grass and terrain use kinds 255 and 205. Keep full winter cover opaque at eaves.
+ bool turf=(m.r>.98 || abs(m.r-.804)<.006) && rock>.65;
  if(m.r>.98 && rock>.65)alpha=max(alpha,.91*cover*thin);
  if(drift)alpha=max(alpha,smoothstep(.04,.56,m.a)*smoothstep(.10,.45,level));
+ // Same sole shape as footprints(), until the next mesh upload.
+ if(dist<24 && stepCount.x>0){
+   [loop]for(int j=0;j<stepCount.x;j++){
+     float4 fp=freshStep[j];
+     float2 v=(w.xy-fp.xy)*20;
+     float l=dot(v,fp.zw), b=dot(v,float2(fp.w,-fp.z));
+     float toe=length(float2((l-1.15)/2.35,b/1.68));
+     float heel=length(float2((l+2.1)/1.42,b/1.45));
+     mark=max(mark,smoothstep(0,1,(1.45-min(toe,heel))*1.35)*step(abs(w.z-stepZ[j]),1.6));
+   }
+ }
  if(dist<24){
    [unroll]for(int n=0;n<4;n++){
      float2 a=tyreNow[n].xy,d=tyreNow[n].zw-a;
@@ -149,6 +164,7 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  // Cold shadows, warm highlights and muddy slush on driven urban surfaces.
  float traffic=saturate(max(mark,trail*sameFloor));
  alpha*=1-.19*traffic*road;
+ if(turf)alpha=max(alpha,smoothstep(.65,.95,level));
  float dirty=saturate(road*(.055+.22*slush)+traffic*(.13+.18*road));
  snow*=lerp(float3(.80,.91,1.05),float3(1.035,1.018,1),setup.y);
  snow=lerp(snow,snow*float3(.67,.58,.49),dirty);
