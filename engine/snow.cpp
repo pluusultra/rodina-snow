@@ -623,7 +623,7 @@ static void checkPresence(float x,float y,float z){
  if(changed)++changes;
 }
 namespace {void scanObjects(float x,float y,float z);}
-// Lua fills 1/0 for the returned ids. The drift mesh is rebuilt only if the loaded set changed.
+// The controller fills 1/0 for the returned ids. The drift mesh is rebuilt only if the loaded set changed.
 API unsigned char* snow_models(float x,float y,float z,unsigned* ids,int* count){
  memset(resident,0,sizeof(resident));*count=0;
  for(auto &t:tiles)if(!resident[t.id]&&inRange(t,x,y,z)){
@@ -2470,7 +2470,13 @@ using Effects=void(__cdecl*)();
 Effects originalEffects=nullptr;
 IDirect3DDevice9* activeDevice=nullptr;
 int lastResult=0;
+#ifdef RODINA_ASI
+IDirect3DDevice9* nativeFrame();
+#endif
 void __cdecl sceneEffects(){
+#ifdef RODINA_ASI
+ activeDevice=nativeFrame();
+#endif
  if(activeDevice){
    double t0=clockMs();lastResult=renderSnow(activeDevice,true);
    float ms=float(clockMs()-t0);renderMs=renderMs*.95f+ms*.05f;renderPeak=max(renderPeak*.985f,ms);
@@ -2478,8 +2484,8 @@ void __cdecl sceneEffects(){
  originalEffects();
 }
 }
-API int snow_scene(IDirect3DDevice9 *dev){
- if(!dev){activeDevice=nullptr;return 0;}
+static int installScene(){
+
  if(!originalEffects){
    auto base=(BYTE*)GetModuleHandleW(nullptr);
    if(uintptr_t(base)!=0x400000)return -10;
@@ -2501,5 +2507,13 @@ API int snow_scene(IDirect3DDevice9 *dev){
    memcpy(site+1,&offset,4);
    VirtualProtect(site,5,old,&old);FlushInstructionCache(GetCurrentProcess(),site,5);
  }
- activeDevice=dev;return lastResult;
+ return 0;
 }
+
+API int snow_scene(IDirect3DDevice9 *dev){
+ if(dev){int rc=installScene();if(rc)return rc;}
+ activeDevice=dev;return dev?lastResult:0;
+}
+#ifdef RODINA_ASI
+#include "native.inl"
+#endif

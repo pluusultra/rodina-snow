@@ -1,4 +1,5 @@
 #include "snow.cpp"
+#include "native.inl"
 #include <cassert>
 #include <cstdio>
 int main(){setvbuf(stdout,nullptr,_IONBF,0);
@@ -64,6 +65,27 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    printf("Drift on the object %.2f m, depth 250%%: %.2f m\n",lo,hi);assert(hi>lo*1.8f);
    snow_stain(94,100,50,.3f);snow_stain(94.1f,100,50,.3f);assert(stains[0].amount>.59f&&stains[1].amount==0);
    dynVerts.clear();++dynVersion;dynModels.clear();
+ }
+ snow_reset();snow_mode(0,1);
+ {
+   snow_mode(1,0);snow_tick(0,0,1,.016f,1);
+   float xy[2];while(snow_query(xy,0))snow_sample(xy[0],xy[1],0,1,0,0);
+   build();
+   alignas(4) BYTE ped[0x7C4]{},car[0xA18]{};
+   ped[0x46C]=1;
+   winter::walk(ped,{0,0,1},true,.016f);
+   winter::walk(ped,{0,.5f,1},true,.016f);
+   assert(nextPrint==1);
+   winter::walk(ped,{9,9,1},true,.016f);
+   assert(nextPrint==1);
+   winter::Matrix m{};m.r.x=m.f.y=m.u.z=1;m.p.z=.5f;
+   winter::field<unsigned short>(car,0x22)=400;
+   float box[]={-1,-2,-.5f,1,2,1};
+   winter::drive(car,m,nullptr,.016f,box);m.p.y=.25f;
+   winter::drive(car,m,nullptr,.016f,box);assert(nextSeg==4);
+   m.p.y=30;winter::drive(car,m,nullptr,.016f,box);assert(nextSeg==4);
+   winter::pause();assert(winter::trails.empty());
+   puts("PASS native footsteps, four wheel tracks and teleport rejection");
  }
  snow_reset();snow_mode(0,1);
  for(int i=0;i<600;i++)snow_tick(0,0,1,.1f,1);
@@ -517,7 +539,3 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  if(!dev)puts("SKIP D3D9 device unavailable");
  DestroyWindow(h);d->Release();
 }
-
-
-
-

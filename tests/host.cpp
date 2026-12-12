@@ -1,27 +1,23 @@
 #include <windows.h>
-#include <cstdio>
 #include <cassert>
-struct lua_State;
-int main(int argc, char**) {
-    HMODULE plugin = LoadLibraryW(L".\\RodinaSnow.asi");
-    assert(plugin && GetProcAddress(plugin,"rs_controller_v1"));
-    if (argc > 1) return 0;
-    HMODULE lua = LoadLibraryW(L".\\lua51.dll");
-    assert(lua);
-#define LUA(name,ret,...) auto name = reinterpret_cast<ret(__cdecl*)(__VA_ARGS__)>(GetProcAddress(lua,#name)); assert(name)
-    LUA(luaL_newstate,lua_State*);
-    LUA(luaL_openlibs,void,lua_State*);
-    LUA(luaL_loadfile,int,lua_State*,const char*);
-    LUA(lua_pcall,int,lua_State*,int,int,int);
-    LUA(lua_tolstring,const char*,lua_State*,int,size_t*);
-    LUA(lua_close,void,lua_State*);
-    auto state=luaL_newstate();
-    assert(state);
-    luaL_openlibs(state);
-    if(luaL_loadfile(state,"../../tests/mock.lua") || lua_pcall(state,0,0,0)){
-        fprintf(stderr,"%s\n",lua_tolstring(state,-1,nullptr));
-        return 1;
-    }
-    lua_close(state);
+#include <cstdio>
+#include <cmath>
+#include <initializer_list>
+int main(){
+    auto mod=LoadLibraryW(L".\\RodinaSnow.asi");assert(mod);
+    assert(!GetProcAddress(mod,"rs_controller_v1"));
+    auto command=(void(__cdecl*)(const char*))GetProcAddress(mod,"rs_command");
+    auto cover=(float(__cdecl*)())GetProcAddress(mod,"rs_cover");
+    assert(command&&cover&&cover()<0);
+    command("start");assert(cover()==0);
+    command(" 100 ");assert(cover()==1);
+    command("150");assert(cover()==1);
+    command("50");assert(fabs(cover()-.5f)<.001);
+    for(auto s:{"blizzard","physics off","objects off","trees off","tracks 20","depth 200","distance 80","status","here","melt","hold","piss anton","off"})
+        command(s);
+    assert(cover()<0);
+    command("75");assert(cover()==.75f);command("off");
+    assert(!GetModuleHandleW(L"lua51.dll")&&!GetModuleHandleW(L"MoonLoader.asi"));
+    assert(GetFileAttributesW(L"moonloader")==INVALID_FILE_ATTRIBUTES);
+    puts("PASS native ASI commands, embedded data, no Lua or MoonLoader");
 }
-
