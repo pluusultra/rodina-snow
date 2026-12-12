@@ -540,6 +540,54 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  printf("Roof above empty / sheltered ground %06lx / %06lx\n",roofLit,roofShelter);
  assert(roofLit==roofShelter);
  int loaded=snow_load("../assets/RodinaSnow.bin");assert(loaded>1000000);
+ // Arz yards: actual RS06 triangles under the two reported locations.
+ {
+   snow_reset();snow_mode(1,0);snow_depth(2);
+   snow_tick(201.797f,1126.0505f,12,.016f,1);
+   memset(resident,1,sizeof resident);build();
+   int center=R*N+R;
+   printf("Yard surface field %.2f height %.3f cover %.2f\n",surface[center].field,groundZ[center],surface[center].cover);
+   if(!good[center]||surface[center].field<.99f)return 31;
+   view._41=-201.797f;view._42=-1126.0505f;view._43=19;dev->SetTransform(D3DTS_VIEW,&view);
+   DWORD lawn=roadPixel(0xff00ff00),black=roadPixel(0xff000000);
+   printf("Yard grass over green %06lx vs black %06lx\n",lawn,black);
+   if(lawn!=black||!(black&255))return 32;
+   snow_tick(144.8459f,1079.3994f,13.2551f,.016f,1);build();
+   auto atWorld=[](int x,int y){return (y-cy+R)*N+x-cx+R;};
+   auto sampleTop=[&](float x,float y){
+     int i=int(floorf(x/step)),j=int(floorf(y/step)),a=atWorld(i,j);
+     float u=x/step-i,v=y/step-j;
+     int b=a+1,c=a+N,d=c+1;
+     if(u+v>1){a=d;swap(b,c);u=1-u;v=1-v;}
+     if(!usable(a,b,c))return -100.f;
+     return verts[a].z*(1-u-v)+verts[b].z*u+verts[c].z*v;
+   };
+   float lowest=100,highest=-100;int missed=0;
+   for(int k=0;k<=200;k++){
+     float f=k/200.f;
+     float z=sampleTop(139.70f+9.69f*f,1080.16f-1.995f*f);
+     if(z<11.16f)missed++;
+     lowest=min(lowest,z);highest=max(highest,z);
+   }
+   printf("Diagonal curb: %d misses / 201, top %.3f..%.3f\n",missed,lowest,highest);
+   if(missed)return 33;
+   vector<pair<pair<int,int>,float>> fixed;
+   for(int j=-5;j<=5;j++)for(int i=-8;i<=8;i++){
+     int k=center+i+j*N;if(!good[k]||!surface[k].baked)continue;
+     int x=cx+i,y=cy+j;
+     fixed.push_back({{x,y},verts[k].z});
+     snow_sample(x*step,y*step,groundZ[k],1,0,1);
+   }
+   snow_tick(155,1080,12,.1f,1);build();
+   float movement=0;
+   for(auto& pt:fixed){
+     int k=atWorld(pt.first.first,pt.first.second);
+     movement=max(movement,abs(verts[k].z-pt.second));
+   }
+   printf("Walking: %zu fixed cells, max vertical change %.5f m\n",fixed.size(),movement);
+   if(fixed.size()<130||movement>.005f)return 34;
+   memset(resident,0,sizeof resident);
+ }
  snow_reset();snow_tick(-1611.4f,-450.57f,53,.016f,1);snow_mode(1,0);
  view._41=1611.4f;view._42=450.57f;view._43=130;
  dev->SetTransform(D3DTS_VIEW,&view);

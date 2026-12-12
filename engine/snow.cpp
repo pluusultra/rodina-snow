@@ -1317,14 +1317,40 @@ static void footprints(){
 constexpr int P=R+10,W=P*2+1;
 struct Ground {float z,cover;unsigned model;float up;int tile;float field;};
 static Ground land[W*W];
+// Rasterize curb edges by distance, including caps narrower than a single cell.
+// Coordinates are tied to the world lattice, never to the current camera pose.
+struct Curb {float z,dist;int tile;};
+static Curb curbs[W*W];
+static float curbBlend[N*N],curbMin[N*N];
+static void curbEdge(V a,V b,int ti){
+ float dx=b.x-a.x,dy=b.y-a.y,len2=dx*dx+dy*dy;
+ if(len2<.0001f)return;
+ constexpr float reach=1.65f;
+ int x0=max(0,int(ceilf((min(a.x,b.x)-reach)/step))-cacheX+P);
+ int x1=min(W-1,int(floorf((max(a.x,b.x)+reach)/step))-cacheX+P);
+ int y0=max(0,int(ceilf((min(a.y,b.y)-reach)/step))-cacheY+P);
+ int y1=min(W-1,int(floorf((max(a.y,b.y)+reach)/step))-cacheY+P);
+ for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
+   float u=(x+cacheX-P)*step-a.x,v=(y+cacheY-P)*step-a.y;
+   float t=sat((u*dx+v*dy)/len2),ex=u-t*dx,ey=v-t*dy,d2=ex*ex+ey*ey;
+   auto& q=curbs[y*W+x];
+   if(d2>=reach*reach||d2>=q.dist*q.dist)continue;
+   q={a.z+t*(b.z-a.z)-.042f,sqrtf(d2),ti};
+ }
+}
 static void preload(){
  unsigned want=dynView==&dynSnap?dynSnapVersion:dynVersion;
  if(abs(cx-cacheX)<9&&abs(cy-cacheY)<9&&abs(pz-cacheZ)<5&&dynBuiltVersion==want)return;
  cacheX=cx;cacheY=cy;cacheZ=pz;dynBuiltVersion=want;
  memset(land,0,sizeof(land));
+ fill_n(curbs,W*W,Curb{0,2,-1});
  const float ox=(cx-P)*step,oy=(cy-P)*step;
  auto raster=[&](const V& a,const V& b,const V& c,unsigned model,int ti){
      int kind=(a.color>>16)&255;
+     if(kind==200&&ti>=0){
+       curbEdge(a,b,ti);curbEdge(b,c,ti);curbEdge(c,a,ti);
+       return;
+     }
      if((kind!=65&&kind!=205&&kind!=255)||(a.color&255)<165)return;
      int x0=max(0,int(ceilf((min({a.x,b.x,c.x})-ox)/step)));
      int x1=min(W-1,int(floorf((max({a.x,b.x,c.x})-ox)/step)));
@@ -1339,8 +1365,12 @@ static void preload(){
        if(s<-.0001f||t<-.0001f||s+t>1.0001f)continue;
        float z=a.z+s*(b.z-a.z)+t*(c.z-a.z)-.042f;
        auto &g=land[y*W+x];
-       if(abs(z-pz)>38.f||(g.model&&abs(g.z-pz+1.f)<=abs(z-pz+1.f)))continue;
+       if(abs(z-pz)>38.f)continue;
+       // Prefer the upper skin on nearly coplanar pieces, even while jumping.
+       if(g.model&&(abs(g.z-z)<.32f?g.z>=z:abs(g.z-pz+1.f)<=abs(z-pz+1.f)))continue;
        float open=((a.color>>24)+s*(float(b.color>>24)-(a.color>>24))+t*(float(c.color>>24)-(a.color>>24)))/255.f;
+       // Outdoor soil accumulates powder under foliage before collision rays arrive.
+       if(kind==255&&ti>=0)open=max(open,.77f);
        g={z,(kind==65?.70f:1.f)*smooth((open-.15f)/.7f),model,max(.3f,(a.color&255)/255.f),ti,kind==255?1.f:kind==205?.8f:0.f};
      }
  };
@@ -1358,21 +1388,41 @@ static void preload(){
    raster(a,dyn[k+1],dyn[k+2],1,-2);
  }
 }
+// Estimate the base beneath a thin raised cap from opposite sides, without
+// inventing a floor across missing geometry or a change of storey.
+static Ground curbBase(int index,const Curb& q){
+ for(int d:{1,W,W+1,W-1}){
+   auto a=land[index-d],b=land[index+d];
+   if(!a.model||!b.model||abs(a.z-b.z)>.29f)continue;
+   if(abs(a.z-q.z)>.32f||abs(b.z-q.z)>.32f)continue;
+   a.z=(a.z+b.z)*.5f;a.cover=(a.cover+b.cover)*.5f;a.field=(a.field+b.field)*.5f;
+   a.tile=q.tile;a.model=tiles[q.tile].id;
+   return a;
+ }
+ return {};
+}
 static void prepareSurface(){
  preload();
  for(int j=0;j<N;j++)for(int i=0;i<N;i++){
    int x=cx+i-R,y=cy+j-R;
-   auto &g=land[(y-cacheY+P)*W+x-cacheX+P];
+   int index=(y-cacheY+P)*W+x-cacheX+P,id=j*N+i;
+   auto g=land[index];auto& q=curbs[index];
+   bool rim=q.tile>=0&&tilePresent(q.tile)&&residentView[tiles[q.tile].id]==1;
+   if(rim&&!g.model&&q.dist<.42f)g=curbBase(index,q);
+   curbMin[id]=curbBlend[id]=0;
    auto &hit=at(x,y);auto &s=surface[j*N+i];
    bool local=known(hit,x,y)&&hit.hit;
    if(g.model&&(g.tile==-2||(residentView[g.model]==1&&tilePresent(g.tile)))&&(!local||abs(hit.z-g.z)<.35f)){
-     s={x,y,g.z,local&&hit.cover==0?0.f:g.cover,local?hit.track:0.f,frame,true};
-     s.up=g.up;s.clear=local?hit.clear:0.f;s.roof=local&&hit.roof;s.baked=true;s.field=g.field;
+     // A late ray through a crown, pole or awning must not cut a
+     // moving hole in a mapped yard. Retain shelter on enclosed surfaces.
+     bool sheltered=local&&hit.roof&&g.cover<.46f;
+     s={x,y,g.z,sheltered?0.f:g.cover,local?hit.track:0.f,frame,true};
+     s.up=g.up;s.clear=local?hit.clear:0.f;s.roof=sheltered;s.baked=true;s.field=g.field;
    }else{s=local?hit:Cell{};s.baked=false;}
-   // A wall or eave can suppress baked exposure even when the local ray
-   // actually found an open lawn. Keep nearby grass covered up to the wall.
-   if(local&&s.baked&&!hit.roof&&hit.up>.9f&&s.field>=.8f)
-     s.cover=max(s.cover,hit.cover*.84f);
+   if(rim&&s.hit&&!s.roof&&abs(q.z-s.z)<.32f){
+     curbBlend[id]=smooth((1.65f-q.dist)/1.15f);
+     curbMin[id]=max(0.f,q.z-s.z+.038f)*smooth((1.65f-q.dist)/.72f);
+   }
    if(s.cover>0)s.cover*=roadKeep(x*step,y*step);
  }
 }
@@ -1582,7 +1632,7 @@ static void drifts(){
    mask[id]=D3DCOLOR_XRGB(value,elevation,int(255*sat(c.track)));
    // Open fields drift up to the waist, banks pile at walls and along the roads.
    float h=(.055f+.40f*windAt(x,y)+.28f*bank)*(1+.55f*c.field)+.85f*bermAt(x,y);
-   raw[id]=snow*fade*bankHeight(min(1.05f,h)*depthScale)*smooth((c.cover-.46f)*1.96f);
+   raw[id]=snow*fade*max(curbMin[id]*sat(depthScale),bankHeight(min(1.05f,h)*depthScale)*smooth((c.cover-.46f)*1.96f));
  }
  // Smooth the drift height over neighbours on the same level to remove the 0.8 m staircase.
  for(int j=0;j<N;j++)for(int i=0;i<N;i++){
@@ -1602,6 +1652,23 @@ static void drifts(){
    float wx=(cx+i-R)*step,wy=(cy+j-R)*step;
    float dist=sqrtf((wx-px)*(wx-px)+(wy-py)*(wy-py)),fade=smooth((driftDistance-dist)/min(38.f,driftDistance*.32f));
    float depth=relief[id];
+   if(curbBlend[id]>0&&i>0&&j>0&&i<N-1&&j<N-1){
+     float sum=0,weight=0;
+     for(int dj=-1;dj<=1;dj++)for(int di=-1;di<=1;di++){
+       int k=id+di+dj*N;
+       if(!good[k]||abs(groundZ[k]-groundZ[id])>.31f||broken(id,k))continue;
+       float w=(di?1.f:2.f)*(dj?1.f:2.f);
+       sum+=w*(groundZ[k]+relief[k]);weight+=w;
+     }
+     raw[id]=max(curbMin[id]*snow*fade*sat(depthScale),depth+curbBlend[id]*(sum/weight-groundZ[id]-depth));
+   }else raw[id]=depth;
+ }
+ for(int j=0;j<N;j++)for(int i=0;i<N;i++){
+   int id=j*N+i;if(!good[id])continue;
+   auto& c=surface[id];
+   float wx=(cx+i-R)*step,wy=(cy+j-R)*step;
+   float dist=hypotf(wx-px,wy-py),fade=smooth((driftDistance-dist)/min(38.f,driftDistance*.32f));
+   float depth=raw[id];
    // Fade out at holes and steps so the drift edge blends into the flat cover.
    bool edge=i==0||j==0||i==N-1||j==N-1;
    for(int dj=-1;dj<=1&&!edge;dj++)for(int di=-1;di<=1;di++){
@@ -1614,6 +1681,10 @@ static void drifts(){
    float alpha=fade*max(edge?0.f:smooth(depth/.025f),thin)*(1-wear);
    if(edge){depth=min(depth*.58f,.24f);alpha=fade*max(thin,smooth(depth/.025f))*(1-wear);}
    if(!c.baked&&c.field>.9f)alpha=max(alpha,fade*smooth(amount*2));
+   if(curbBlend[id]>0){
+     depth=max(depth,curbMin[id]*snow*fade*sat(depthScale));
+     alpha=max(alpha,fade*snow*curbBlend[id]*sat(depthScale));
+   }
    if(thin>0)depth=max(depth,.012f);
    relief[id]=depth;
    verts[id]={wx,wy,c.z+.052f+depth,D3DCOLOR_ARGB(int(alpha*255),230,150,255)};

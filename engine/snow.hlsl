@@ -133,7 +133,7 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  float packed=lerp(1,.94-.38*slush,asphalt)*(1-.12*walk*fine);
  float alpha=wear*cover*thin*m.a*packed*lerp(.78,1,rock);
  // Grass and terrain use kinds 255 and 205. Keep full winter cover opaque at eaves.
- bool turf=(m.r>.98 || abs(m.r-.804)<.006) && rock>.65;
+ bool turf=(m.r>.98 || abs(m.r-.804)<.006 || abs(m.r-.784)<.006) && rock>.65;
  if(m.r>.98 && rock>.65)alpha=max(alpha,.91*cover*thin);
  if(drift)alpha=max(alpha,smoothstep(.04,.56,m.a)*smoothstep(.10,.45,level));
  // Same sole shape as footprints(), until the next mesh upload.

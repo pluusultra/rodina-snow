@@ -29,6 +29,11 @@ let modelId,parentId,origin,lods=0,roofs=0;let here=[],picks=0;
 function add(a,b,c,kind,mat,name,group){
  let x=b[0]-a[0],y=b[1]-a[1],z=b[2]-a[2],u=c[0]-a[0],v=c[1]-a[1],w=c[2]-a[2],nx=y*w-z*v,ny=z*u-x*w,nz=x*v-y*u,l=Math.sqrt(nx*nx+ny*ny+nz*nz);
  if(!(nz>.34*l&&nz>.0001)||!Number.isFinite(a[2]))return;
+ // Preserve narrow curb caps separately from the much larger pavement using the same texture.
+ if(/bord|curb|kerb|porebr|por[e]?br|bordur/.test(mat)&&nz>.94*l){
+   const span=Math.max(Math.hypot(x,y),Math.hypot(u,v),Math.hypot(u-x,v-y));
+   if(span>.35&&nz/span<.48)kind=200;
+ }
  let dx=-1611.4-a[0],dy=-450.57-a[1],h=(dx*v-dy*u)/nz,k=(dy*x-dx*y)/nz;
  if(h>=0&&k>=0&&h+k<=1)here.push([name,mat,kind,a[2]+h*z+k*w]);
  let key=seen.size;
@@ -62,7 +67,7 @@ for(let match of fs.readFileSync(root+'/rodina/gta.dat','latin1').matchAll(/^IPL
  function transform([x,y,z]){let a=2*(qz*y-qy*z),b=2*(qx*z-qz*x),c=2*(qy*x-qx*y);return [tx+x+qw*a+qz*b-qy*c,ty+y+qw*b+qx*c-qz*a,tz+z+qw*c+qy*a-qx*b]}
  if(!cache.has(name)){if(cache.size>40)cache.clear();try{cache.set(name,parse(name))}catch(e){if(!parentId)throw e;console.warn("Invalid LOD",name,e.message);miss.add(name);continue}}
  if(!parentId&&!/^lod|_lod|^l[o0]d/.test(name))for(let [a,b,c,m] of cache.get(name)){
-   if(/leaf|leav|foliage|bush|branch|flower|alpha|shadow|_tree|light/.test(m))continue;
+   if(/leaf|leav|foliage|bush|branch|flower|alpha|shadow|_tree|light|vetvick|vetki/.test(m))continue;
    let A=transform(a),B=transform(b),C=transform(c);
    let x=B[0]-A[0],y=B[1]-A[1],z=B[2]-A[2],u=C[0]-A[0],v=C[1]-A[1],w=C[2]-A[2],nz=x*v-y*u,l=Math.hypot(y*w-z*v,z*u-x*w,nz);
    if(!(Math.abs(nz)>.25*l)||Math.abs(nz)<.02)continue;      // walls do not shelter the ground
@@ -70,7 +75,7 @@ for(let match of fs.readFileSync(root+'/rodina/gta.dat','latin1').matchAll(/^IPL
  }
  for(let [a,b,c,m] of cache.get(name)){
  if(/water|glass|window|shadow|railtrack|railway|^rail|^sky|bush|leaf|leav|foliage|fence|branch|bark|flower|(?<!t_)grate|light|alpha|zabor|_tree/.test(m))continue;
- let road=/asph|asf|road|wolv_dr|tarmac|highway|dorog|pavement|paving|sidewalk|tro[t?]|track|gravel|rail/.test(m);
+ let road=!/dirt|grass|trava|gazon|soil|ground|mud/.test(m)&&/asph|asf|road|wolv_dr|tarmac|highway|dorog|pavement|paving|sidewalk|tro[t?]|track|gravel|rail/.test(m);
  let grass=/gras|land|^les$|ground|sand|mud|soil|rock|stone|cliff|dirt|trava|field|earth|gazon|grnt|trav|sneg|graw|pesc|pesok|parkway/.test(m);
  let roof=/roof|krish|krysh|krisha|cherepic|shifer/.test(m);
  if(roof)roofs++;
