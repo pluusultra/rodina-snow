@@ -165,6 +165,9 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  float traffic=saturate(max(mark,trail*sameFloor));
  alpha*=1-.19*traffic*road;
  if(turf)alpha=max(alpha,smoothstep(.65,.95,level));
+ // Overlapping widened pavement edges must not blend a second time at full cover.
+ if(abs(m.r-.255)<.005 && rock>.9 && m.a>.97)
+   alpha=lerp(alpha,wear,smoothstep(.78,.98,level));
  float dirty=saturate(road*(.055+.22*slush)+traffic*(.13+.18*road));
  snow*=lerp(float3(.80,.91,1.05),float3(1.035,1.018,1),setup.y);
  snow=lerp(snow,snow*float3(.67,.58,.49),dirty);

@@ -29,7 +29,7 @@ for(let m of fs.readFileSync(root+'/rodina/gta.dat','latin1').matchAll(/^IDE\s+(
 // autosch_fence_1 includes a hedge and a masonry wall.
 let models=new Set([14900]),textures=new Set();
 // Include streamed mapping and server models even without an entry in VEG.
-const foliage=/tree|pine|elka|berez|birch|bush|hvoya|krona|kust|vetk|vetv|leaves|leaf|fir_|oak|abies|palm|sosna|derev|listva|spruce|maple|pberk|lod_der|mugopine/;
+const foliage=/hedge|tree|pine|elka|berez|birch|bush|hvoya|krona|kust|vetk|vetv|leaves|leaf|fir_|oak|abies|palm|sosna|derev|listva|spruce|maple|pberk|lod_der|mugopine/;
 for(let [id,name] of ide)if(id<20000&&foliage.test(name))models.add(id);
 for(let m of fs.readFileSync(root+'/rodina/gta.dat','latin1').matchAll(/^IPL\s+([^\r\n]+\.ipl)/gmi)){
  let f=m[1].replaceAll('\\','/');if(!/VEG\//i.test(f)||!fs.existsSync(root+'/'+f))continue;
@@ -39,12 +39,21 @@ for(let m of fs.readFileSync(root+'/rodina/gta.dat','latin1').matchAll(/^IPL\s+(
    if(inside&&/^\d/.test(l))models.add(+l.split(',')[0]);
  }
 }
+// A hedge is often one material in a housing block or fence DFF.
+const hedge=/hedge|bush|kust|shrub|izgor|^h2_nat_ivy$/;
 let out=[];
-for(let id of models){
- let name=ide.get(id);if(!name)continue;
+const extraLeaves=new Set('firtopx norway beechalder obranch pbranch lentisk mbranch kb_ivy2_256 cedar1 cedar2 cypress2 cypress1 berktak sprucbr orien2 planta256 hazelbrnch tuning_bush fisland_foll_1'.split(' '));
+// Trunk splits verified in the DFF Bin Mesh, including 5024 and 2653.
+const trunks=new Set('pberk picea_abies1 bzelka1 pine1(1) kbtree3_test lodny26_tree_tm_9 obj71_trees2_tx2 easter_25_tree_2'.split(' '));
+for(let [id,name] of ide){
+ if(id<=0||id>=20000)continue;
+ if(!files.has(name+".dff"))continue;
  let t;try{t=parse(name+'.dff')}catch(e){continue}
+ let hasHedge=t.some(m=>hedge.test(m));
+ if(!models.has(id)&&!hasHedge)continue;
+ if(hasHedge)out.push('h '+id);
  let leaf=false;
- for(let m of t){if(!m||/treebase|treegrid|_base|stub|derevdom|toys|treehouse|bench|money|spine|icbelka|tuning|bark|stump|stone|brick|zemla|tomato|grass|dirt|kora|stvol|trunk|wood|wall_|concr|metal|fence|roof|road|pavem|sand|plank|asph|_pot|pot_|shadow/.test(m))continue;if(!foliage.test(m)&&!/^(sopk_forest_[bd]|tree_lodpaper_der[12]|spikeybushfull|genbush|bushwall)$/.test(m))continue;textures.add(m);leaf=true}
+ for(let m of t){if(trunks.has(m))continue;if(hedge.test(m)){textures.add(m);leaf=true;continue}if(!models.has(id))continue;if(extraLeaves.has(m)){textures.add(m);leaf=true;continue}if(!m||/treebase|treegrid|_base|stub|derevdom|toys|treehouse|bench|money|spine|icbelka|tuning|bark|stump|stone|brick|zemla|tomato|grass|dirt|kora|stvol|trunk|wood|wall_|concr|metal|fence|roof|road|pavem|sand|plank|asph|_pot|pot_|shadow/.test(m))continue;if(!foliage.test(m)&&!/^(sopk_forest_[bd]|tree_lodpaper_der[12]|spikeybushfull|genbush|bushwall)$/.test(m))continue;textures.add(m);leaf=true}
  if(leaf)out.push('m '+id);
 }
 for(let x of textures)out.push('t '+x);

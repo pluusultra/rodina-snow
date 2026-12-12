@@ -49,7 +49,9 @@ static unsigned binKey(int x,int y,int a){
 // Trench left by a ped wading through a deep drift: a continuous furrow with banks.
 struct Wade {float x0,y0,x1,y1,z,s0,strength,born;};
 constexpr int WADES=4096;
-Wade wades[WADES]{};
+// The last slot is the live cut ahead of the running player: rewritten every
+// frame, never kept in the ring (thousands of overlapping copies made every rebuild slow).
+Wade wades[WADES+1]{};
 thread_local Wade* wadeView=wades;
 unsigned nextWade;
 // Vehicle underside: a height map of the lowest collision surface in model space, one value
@@ -62,7 +64,11 @@ Shape shapeTable[SHAPES];               // filled once per model, never changed 
 int shapeCount=0;
 struct Body {float o[3],r[3],f[3],u[3];int shape;float strength;};
 constexpr int BODIES=1024;
-Body bodies[BODIES]{};
+constexpr int PREVIEW=3;
+Body bodies[BODIES+PREVIEW]{};
+static void clearPreview(){
+ for(int i=0;i<PREVIEW;i++)bodies[BODIES+i].strength=0;
+}
 thread_local Body* bodyView=bodies;
 unsigned nextBody;
 struct Blade {float x,y,z,rx,ry,rz,half,bias,power,life;};
@@ -98,7 +104,7 @@ uint16_t ploughs[S*S];                // low byte trench depth, high byte bank
 // up: surface normal z (1 = flat). clear: snow swept off by a train, 0..1.
 // roof: the ray found a roof above this ground. baked: the surface comes from RodinaSnow.bin (build only).
 // field: open ground (grass, soil) 1, rough terrain .8, paved 0, unknown (rays) .5: deep drifts grow on open ground.
-struct Cell {int x=0,y=0; float z=0,cover=0,track=0; unsigned stamp=0; bool hit=false; float up=1,clear=0; bool roof=false,baked=false; float field=.5f;};
+struct Cell {int x=0,y=0; float z=0,cover=0,track=0; unsigned stamp=0; bool hit=false; float up=1,clear=0; bool roof=false,baked=false; float field=.5f; bool foliage=false;};
 Cell grid[N*N];
 struct Offset {int x,y;};
 vector<Offset> order;
@@ -195,7 +201,7 @@ static void finishJob();
 static void resetParticles();
 API float snow_delay(){return trackDelay;}
 // Eased drift state per world cell (see ease()).
-struct Ease {int x=INT_MIN,y=0;float z=0,a=0,m=1;bool on=false;};
+struct Ease {int x=INT_MIN,y=0;float z=0,a=0,m=1;bool on=false;float floor=0;};
 static Ease easeRing[N*N];
 static bool stillEasing=false;
 API void snow_reset(){
@@ -246,8 +252,8 @@ API void snow_sample(float x,float y,float z,float up,int roof,int road){
  bool ok=up>.48f&&isfinite(z);
  Cell next{i,j,z,ok&&!roof?smooth((up-.48f)*2.6f)*(road?.64f:1.f):0.f,old,frame,ok};
  if(road==2){next.field=1;next.cover=ok&&!roof?smooth((up-.48f)*2.6f):0;}
- next.up=ok?min(1.f,up):1.f;next.clear=same?c.clear:0.f;next.roof=ok&&roof;
- if(!was||c.field!=next.field||c.hit!=next.hit||c.roof!=next.roof||abs(c.z-next.z)>.02f||abs(c.cover-next.cover)>.01f)++changes;
+ next.foliage=road==3;next.up=ok?min(1.f,up):1.f;next.clear=same?c.clear:0.f;next.roof=ok&&roof;
+ if(!was||c.foliage!=next.foliage||c.field!=next.field||c.hit!=next.hit||c.roof!=next.roof||abs(c.z-next.z)>.02f||abs(c.cover-next.cover)>.01f)++changes;
  c=next;
 }
 static void trackCell(float x,float y,float z,float width){
@@ -339,10 +345,28 @@ API void snow_mark(float x,float y,float z,float width){
 // A walking ped ploughs a furrow: (x0,y0)-(x1,y1) on ground z, s0 = path length at the start.
 // The furrow depth follows the drift height, so it only shows in deep snow.
 API void snow_wade(float x0,float y0,float x1,float y1,float z,float s0){
- if(amount<=0||!onSnow(x1,y1,z))return;
+ if(amount<=0||(!onSnow(x1,y1,z)&&!onSnow(x0,y0,z)))return;
  if(hypotf(x1-x0,y1-y0)>2.f){x0=x1;y0=y1;}
  if(abs(x1-px)<1.5f&&abs(y1-py)<1.5f)contact();
+ // Continue the last segment while the path stays straight: each furrow texel is then
+ // drawn by a couple of segments instead of a dozen 10 cm pieces (the rebuild cost).
+ if(nextWade){
+   Wade& w=wades[(nextWade-1)%WADES];
+   float ax=w.x1-w.x0,ay=w.y1-w.y0,bx=x1-x0,by=y1-y0,la=hypotf(ax,ay),lb=hypotf(bx,by);
+   if(w.strength>.99f&&w.x1==x0&&w.y1==y0&&abs(w.z-z)<.1f&&seconds-w.born<1.f&&
+     la>1e-3f&&la+lb<.6f&&ax*bx+ay*by>.985f*la*lb){w.x1=x1;w.y1=y1;++changes;return;}
+ }
  wades[nextWade++%WADES]={x0,y0,x1,y1,z,s0,1.f,seconds};++changes;
+}
+// The cut ahead of the running player; a zero-length segment removes it.
+API void snow_wade_lead(float x0,float y0,float x1,float y1,float z,float s0){
+ Wade& w=wades[WADES];
+ if(amount<=0||(x0==x1&&y0==y1)||hypotf(x1-x0,y1-y0)>2.f||(!onSnow(x1,y1,z)&&!onSnow(x0,y0,z))){
+   if(w.strength>0){w.strength=0;++changes;}
+   return;
+ }
+ if(abs(x1-px)<1.5f&&abs(y1-py)<1.5f)contact();
+ w={x0,y0,x1,y1,z,s0,1.f,seconds};++changes;
 }
 // Yellow snow: where a ped relieves himself (/piss). A small list of spots, drawn by the shader.
 API void snow_stain(float x,float y,float z,float add){
@@ -490,7 +514,8 @@ API int snow_body(int model,const float* dims,const float* xf,int rail){
     abs(prev.o[2]-xf[2])<.06f&&abs(prev.f[0]-b.f[0])<.06f&&abs(prev.f[1]-b.f[1])<.06f&&
     abs(prev.f[2]-b.f[2])<.03f&&abs(prev.r[2]-b.r[2])<.03f)prev.strength=0;
  if(nextBody>96&&!rail){
-   for(auto& old:bodies){
+   for(int n=0;n<BODIES;n++){
+     auto& old=bodies[n];
      if(old.strength<=0||old.shape!=id||abs(old.o[0]-xf[0])>.65f||abs(old.o[1]-xf[1])>.65f)continue;
      float dx=old.o[0]-xf[0],dy=old.o[1]-xf[1];
      if(abs(dx*b.r[0]+dy*b.r[1])<.09f&&abs(old.o[2]-xf[2])<.04f&&
@@ -525,7 +550,7 @@ API int snow_body(int model,const float* dims,const float* xf,int rail){
 namespace {
 V verts[N*N];bool good[N*N];
 float groundZ[N*N],slopeTan[N*N];
-bool roadside[N*N];
+bool roadside[N*N],mappedOpen[N*N];
 // Height difference two cells may have and still be one continuous surface: a little noise
 // plus what their own slope explains over a (diagonal) cell. More than that is a step, a curb
 // or a stair riser: the drift sheet must not be stretched across it.
@@ -533,6 +558,7 @@ float stepLimit(int a,int b){
  float limit=max((roadside[a]||roadside[b])?.29f:.12f,.12f+1.14f*max(slopeTan[a],slopeTan[b]));
  float rise=abs(groundZ[a]-groundZ[b]);
  if(rise<=limit||rise>.30f)return limit;
+ if(mappedOpen[a]&&mappedOpen[b])return .30f;
  // A single curb has a flat landing on both sides. Never extend this
  // allowance along a staircase, or over an unknown part of the map.
  int d=b-a,l=a-d,r=b+d;
@@ -557,6 +583,13 @@ void triangle(int i,int j,int k){mesh.push_back(verts[i]);mesh.push_back(verts[j
 struct Tile {vector<V> v;float x,y,z,r,hx,hy,hz;unsigned id,parent,first;float ox=0,oy=0,oz=0;bool origin=false;};
 struct Chunk {int first=0,count=0;float x=0,y=0,z=0,hx=0,hy=0,hz=0,r=0;UINT verts=0;IDirect3DVertexBuffer9* vb=nullptr;unsigned used=0;};
 static unsigned char resident[65536],residentSeen[65536];
+// Require consecutive misses before removing a previously loaded surface.
+static bool streamVisible(unsigned char& grace,bool found){
+ if(found){grace=2;return true;}
+ if(!grace)return false;
+ --grace;return true;
+}
+static unsigned char modelGrace[65536];
 static thread_local unsigned char* residentView=resident;
 static bool residentPending=false;
 static float boxDist2(float x0,float y0,float z0,float hx,float hy,float hz,float x,float y,float z){
@@ -571,7 +604,7 @@ static vector<Chunk> chunks;
 // Is the map instance of each tile still in the game world? The server may remove buildings
 // (RemoveBuildingForPlayer) and put its own objects there: the snow of a removed building would
 // hang in the air. Indexed like tiles; 1 = present (also when the check is not possible).
-static vector<unsigned char> present,presentSnap;
+static vector<unsigned char> present,presentSnap,instanceGrace;
 static thread_local const unsigned char* presentView=nullptr;
 static thread_local size_t presentCount=0;
 static bool tilePresent(int k){return !presentView||k<0||size_t(k)>=presentCount||presentView[k];}
@@ -628,6 +661,7 @@ static void checkPresence(float x,float y,float z){
    for(;it!=found.end()&&it->model==int(t.id)&&!here;++it)
      here=abs(it->x-t.ox)<1.5f&&abs(it->y-t.oy)<1.5f&&abs(it->z-t.oz)<3.f;
    checked++;if(!here)missing++;
+   here=streamVisible(instanceGrace[k],here);
    if(present[k]!=(here?1:0)){present[k]=here?1:0;changed=true;}
  }
  // Most instances must be found, or the pool layout is not the one we know: keep everything.
@@ -681,6 +715,14 @@ API int snow_presence(int* missing){if(missing)*missing=presentMissing;return pr
 // with a collision mesh gives its upward faces as snow cover, and the drift build uses them as
 // ground. Faces under another face of these objects (a floor under a roof) stay bare.
 namespace {
+// These moving rims have a solid collision envelope, not a walkable deck.
+static bool wheelRide(int id){
+ switch(id){
+ case 17415:case 17488:case 15707:case 6132:case 6133:
+ case 10187:case 10188:case 18877:case 18878:case 18879:case 19316:return true;
+ default:return false;
+ }
+}
 struct DynModel {int model=-1;bool ok=false;float size=0;vector<float> tri;vector<uint8_t> surf;};
 vector<DynModel> dynModels;
 struct DynObj {int model;float m[12];};          // right, forward, up, position
@@ -789,6 +831,7 @@ void rebuildDyn(const vector<DynObj>& list){
  auto colKey=[](float x,float y){return (int64_t(floorf(y))<<32)+int64_t(int(floorf(x))+1000000);};
  vector<V> up;vector<float> occ;vector<uint8_t> occDown;
  for(auto& o:list){
+   if(wheelRide(o.model))continue;
    DynModel* d=dynModel(o.model);if(!d||!d->ok)continue;
    const float* m=o.m;
    for(size_t t=0;t<d->surf.size();t++){
@@ -866,6 +909,7 @@ void scanObjects(float x,float y,float z){
  // Map objects already baked from the IPL at the same place are skipped.
  vector<DynObj> keep;
  for(auto& o:dynSeen){
+   if(wheelRide(o.model))continue;
    bool still=false;
    for(auto& p:dynLast)if(sameObj(o,p)){still=true;break;}
    if(!still)continue;
@@ -901,7 +945,7 @@ static void smoothTile(Tile& t){
  auto q=[](float v){return uint64_t(uint32_t(int32_t(lroundf(v*40.f))))&0x1fffff;};
  for(uint32_t i=0;i<n;i++){
    unsigned kind=(t.v[i].color>>16)&255;
-   if(kind==140||kind==120)continue;
+   if(kind==140||kind==145||kind==120)continue;
    keys.push_back({(q(t.v[i].x)<<42)|(q(t.v[i].y)<<21)|q(t.v[i].z),i});
  }
  sort(keys.begin(),keys.end(),[](const Key&a,const Key&b){return a.k<b.k;});
@@ -962,7 +1006,7 @@ static void widen(Tile& t){
  for(size_t i=0;i<t.v.size();i+=3){
    V *v=t.v.data()+i;
    unsigned kind=(v[0].color>>16)&255;
-   if(kind==140||kind==120)continue; // preserve roof silhouettes
+   if(kind==140||kind==145||kind==120)continue; // preserve roof silhouettes
    float x=(v[0].x+v[1].x+v[2].x)/3,y=(v[0].y+v[1].y+v[2].y)/3,z=(v[0].z+v[1].z+v[2].z)/3;
    for(int j=0;j<3;j++){
     float dx=v[j].x-x,dy=v[j].y-y,dz=v[j].z-z;
@@ -1058,6 +1102,7 @@ API int snow_load(const char* path){
  bakedInst.clear();
  for(auto& t:tiles)if(t.origin)bakedInst.push_back({int(t.id),t.ox,t.oy,t.oz});
  sort(bakedInst.begin(),bakedInst.end(),[](const BakedInst& a,const BakedInst& b){return a.model<b.model;});
+ memset(modelGrace,0,sizeof modelGrace);instanceGrace.assign(tiles.size(),0);
  present.assign(tiles.size(),1);presentSnap.assign(tiles.size(),1);presenceState=0;presentMissing=0;presentView=present.data();presentCount=present.size();
  return total;
 }
@@ -1097,6 +1142,7 @@ static float bermAt(int x,int y){
  c={x,y,version,h};return h;
 }
 static float relief[N*N],raw[N*N];
+static bool rim[N*N];
 static DWORD mask[N*N];
 static float maxDepth;
 API int snow_step(float x,float y,float z,float dx,float dy){
@@ -1256,7 +1302,7 @@ static void furrows(){
  if(ploughUsed)memset(ploughs,0,sizeof(ploughs));
  ploughUsed=false;
  constexpr float REACH=.64f; // furrow radius + bank width, m
- for(int n=0;n<WADES;n++){
+ for(int n=0;n<=WADES;n++){
    auto& p=wadeView[n];
    if(p.strength<=0)continue;
    float u0=texU(p.x0),v0=texV(p.y0),u1=texU(p.x1),v1=texV(p.y1);
@@ -1266,7 +1312,10 @@ static void furrows(){
    float fade=windowFade((u0+u1)*.5f,(v0+v1)*.5f);
    if(fade<=0)continue;
    const Cell* c=surf(int(round(p.x1/step)),int(round(p.y1/step)));
-   if(!c||abs(c->z-p.z)>.65f||c->cover<=0)continue;
+   if(!c||abs(c->z-p.z)>.65f||c->cover<=0){
+     c=surf(int(round(p.x0/step)),int(round(p.y0/step)));
+     if(!c||abs(c->z-p.z)>.65f||c->cover<=0)continue;
+   }
    markRefine(lu,lv,hu,hv);ploughUsed=true;
    float du=u1-u0,dv=v1-v0,len2=max(1e-4f,du*du+dv*dv),len=sqrtf(len2)*.05f;
    float k=p.strength*fade;
@@ -1315,8 +1364,9 @@ static void footprints(){
 // Rasterise nearby static terrain once per 6.4 m of travel. Extra cells
 // cover movement between cache rebuilds. Ray samples handle local objects.
 constexpr int P=R+10,W=P*2+1;
-struct Ground {float z,cover;unsigned model;float up;int tile;float field;};
-static Ground land[W*W];
+struct Ground {float z,cover;unsigned model;float up;int tile;float field;bool raised=false;};
+static Ground land[W*W],lower[W*W];
+static unsigned char stacked[W*W],core[W*W];
 // Rasterize curb edges by distance, including caps narrower than a single cell.
 // Coordinates are tied to the world lattice, never to the current camera pose.
 struct Curb {float z,dist;int tile;};
@@ -1338,11 +1388,38 @@ static void curbEdge(V a,V b,int ti){
    q={a.z+t*(b.z-a.z)-.042f,sqrtf(d2),ti};
  }
 }
+// Pick one layer per cell from the map alone, never from the player's height:
+// a jump or standing on a crate must not swap them. A wide top (a platform,
+// a bridge, a ramp, a deck) wins over the ground beneath it; a narrow top
+// (a barrier, a crate, a low wall, under 3 cells across) and a building roof
+// a person fits under (a canopy, an overhang) yield to the ground.
+static void settleLayers(){
+ for(int k=0;k<W*W;k++){
+   auto &g=land[k],&l=lower[k];
+   float gap=g.model&&l.model?g.z-l.z:0;
+   stacked[k]=gap>=.32f&&!(g.raised&&gap>=2.5f);
+   if(gap>=2.5f&&g.raised)g=l;
+ }
+ memset(core,0,sizeof core);
+ for(int y=1;y<W-1;y++)for(int x=1;x<W-1;x++){
+   int k=y*W+x;bool all=stacked[k];
+   for(int j=-1;j<=1&&all;j++)for(int i=-1;i<=1&&all;i++)all=stacked[k+j*W+i]!=0;
+   core[k]=all;
+ }
+ for(int y=0;y<W;y++)for(int x=0;x<W;x++){
+   int k=y*W+x;if(!stacked[k])continue;
+   bool wide=false;
+   for(int j=-1;j<=1&&!wide;j++)for(int i=-1;i<=1&&!wide;i++){
+     int a=x+i,b=y+j;wide=a>=0&&b>=0&&a<W&&b<W&&core[b*W+a];
+   }
+   if(!wide)land[k]=lower[k];
+ }
+}
 static void preload(){
  unsigned want=dynView==&dynSnap?dynSnapVersion:dynVersion;
- if(abs(cx-cacheX)<9&&abs(cy-cacheY)<9&&abs(pz-cacheZ)<5&&dynBuiltVersion==want)return;
+ if(abs(cx-cacheX)<9&&abs(cy-cacheY)<9&&abs(pz-cacheZ)<8.f&&dynBuiltVersion==want)return;
  cacheX=cx;cacheY=cy;cacheZ=pz;dynBuiltVersion=want;
- memset(land,0,sizeof(land));
+ memset(land,0,sizeof(land));memset(lower,0,sizeof(lower));
  fill_n(curbs,W*W,Curb{0,2,-1});
  const float ox=(cx-P)*step,oy=(cy-P)*step;
  auto raster=[&](const V& a,const V& b,const V& c,unsigned model,int ti){
@@ -1351,7 +1428,8 @@ static void preload(){
        curbEdge(a,b,ti);curbEdge(b,c,ti);curbEdge(c,a,ti);
        return;
      }
-     if((kind!=65&&kind!=205&&kind!=255)||(a.color&255)<165)return;
+     bool raised=kind==140||kind==145||kind==120;
+     if((!raised&&kind!=65&&kind!=205&&kind!=255)||(a.color&255)<(raised?200:165))return;
      int x0=max(0,int(ceilf((min({a.x,b.x,c.x})-ox)/step)));
      int x1=min(W-1,int(floorf((max({a.x,b.x,c.x})-ox)/step)));
      int y0=max(0,int(ceilf((min({a.y,b.y,c.y})-oy)/step)));
@@ -1366,12 +1444,14 @@ static void preload(){
        float z=a.z+s*(b.z-a.z)+t*(c.z-a.z)-.042f;
        auto &g=land[y*W+x];
        if(abs(z-pz)>38.f)continue;
-       // Prefer the upper skin on nearly coplanar pieces, even while jumping.
-       if(g.model&&(abs(g.z-z)<.32f?g.z>=z:abs(g.z-pz+1.f)<=abs(z-pz+1.f)))continue;
        float open=((a.color>>24)+s*(float(b.color>>24)-(a.color>>24))+t*(float(c.color>>24)-(a.color>>24)))/255.f;
        // Outdoor soil accumulates powder under foliage before collision rays arrive.
        if(kind==255&&ti>=0)open=max(open,.77f);
-       g={z,(kind==65?.70f:1.f)*smooth((open-.15f)/.7f),model,max(.3f,(a.color&255)/255.f),ti,kind==255?1.f:kind==205?.8f:0.f};
+       Ground n{z,(kind==65?.70f:1.f)*smooth((open-.15f)/.7f),model,max(.3f,(a.color&255)/255.f),ti,kind==255?1.f:kind==205?.8f:raised?.55f:0.f,raised};
+       // Keep the top and the bottom skin; settleLayers() picks one per cell.
+       if(!g.model||z>g.z)g=n;
+       auto& l=lower[y*W+x];
+       if(!l.model||z<l.z)l=n;
      }
  };
  for(int ti=0;ti<int(tiles.size());ti++){
@@ -1387,6 +1467,7 @@ static void preload(){
    if(abs(a.x-cx*step)>reach+60||abs(a.y-cy*step)>reach+60)continue;
    raster(a,dyn[k+1],dyn[k+2],1,-2);
  }
+ settleLayers();
 }
 // Estimate the base beneath a thin raised cap from opposite sides, without
 // inventing a floor across missing geometry or a change of storey.
@@ -1412,18 +1493,29 @@ static void prepareSurface(){
    curbMin[id]=curbBlend[id]=0;
    auto &hit=at(x,y);auto &s=surface[j*N+i];
    bool local=known(hit,x,y)&&hit.hit;
-   if(g.model&&(g.tile==-2||(residentView[g.model]==1&&tilePresent(g.tile)))&&(!local||abs(hit.z-g.z)<.35f)){
+   // Keep the mapped outdoor floor beneath fences, shrubs and low props.
+   // A ray hitting a different walkable storey still wins.
+   float rise=hit.z-g.z;
+   bool prop=local&&g.tile>=0&&g.cover>.46f&&(hit.foliage||(rise>=.35f&&rise<2.6f));
+   // A ray that dropped under a roof finds the floor below a mapped deck:
+   // keep the deck, which a ray from above the player would have found.
+   bool under=local&&hit.roof&&rise<-.35f;
+   if(g.model&&(g.tile==-2||(residentView[g.model]==1&&tilePresent(g.tile)))&&(!local||prop||under||abs(rise)<.35f)){
      // A late ray through a crown, pole or awning must not cut a
      // moving hole in a mapped yard. Retain shelter on enclosed surfaces.
      bool sheltered=local&&hit.roof&&g.cover<.46f;
      s={x,y,g.z,sheltered?0.f:g.cover,local?hit.track:0.f,frame,true};
      s.up=g.up;s.clear=local?hit.clear:0.f;s.roof=sheltered;s.baked=true;s.field=g.field;
    }else{s=local?hit:Cell{};s.baked=false;}
+   // Live grass may fill an unmapped exposure gap, but must not move a mapped curb.
+   if(local&&!prop&&!hit.roof&&hit.field>.9f&&s.baked&&!g.raised&&g.cover<.46f&&hit.up>.85f){
+     s.field=1;s.cover=max(s.cover,hit.cover);s.z=max(s.z,hit.z);
+   }
    if(rim&&s.hit&&!s.roof&&abs(q.z-s.z)<.32f){
      curbBlend[id]=smooth((1.65f-q.dist)/1.15f);
      curbMin[id]=max(0.f,q.z-s.z+.038f)*smooth((1.65f-q.dist)/.72f);
    }
-   if(s.cover>0)s.cover*=roadKeep(x*step,y*step);
+   if(s.cover>0&&!(s.baked&&g.raised))s.cover*=roadKeep(x*step,y*step);
  }
 }
 // Fill a single missing sample only when surrounded on all four sides.
@@ -1447,7 +1539,7 @@ static void bodyCuts(){
  for(auto& q:quadCeil)q=1e9f;
  for(auto& q:quadTop)q=-1e9f;
  memset(bodyRefine,0,sizeof bodyRefine);
- for(int n=0;n<BODIES;n++){
+ for(int n=0;n<BODIES+PREVIEW;n++){
    const Body& b=bodyView[n];
    if(b.strength<=0||b.shape<0||b.shape>=shapeCount)continue;
    const Shape& s=shapeTable[b.shape];
@@ -1575,11 +1667,11 @@ static void ease(){
    }
    V& v=verts[id];
    float zt=v.z,at=(v.color>>24)/255.f;
-   if(e.x!=x||e.y!=y)e={x,y,zt,at,mt,true};
+   if(e.x!=x||e.y!=y)e={x,y,zt,at,mt,true,groundZ[id]};
    else{
-     if(!e.on||abs(zt-e.z)>.5f){e.z=zt;e.a=0;}
+     if(!e.on||abs(groundZ[id]-e.floor)>.5f){e.z=zt;e.a=0;}
      else e.z+=(zt-e.z)*k;
-     e.a+=(at-e.a)*k;e.m+=(mt-e.m)*k;e.on=true;
+     e.a+=(at-e.a)*k;e.m+=(mt-e.m)*k;e.on=true;e.floor=groundZ[id];
    }
    if(abs(zt-e.z)<.002f&&abs(at-e.a)<.008f&&abs(mt-e.m)<.008f){e.z=zt;e.a=at;e.m=mt;}
    else moving=true;
@@ -1600,6 +1692,7 @@ static void drifts(){
    float dx=(i-R)*step,dy=(j-R)*step;
    good[id]=dx*dx+dy*dy<(driftDistance+2)*(driftDistance+2)&&known(c,x,y)&&c.hit;
    groundZ[id]=c.z;
+   mappedOpen[id]=good[id]&&c.baked&&!c.roof&&c.cover>0;
    roadside[id]=good[id]&&!c.roof&&roadAt(x*step,y*step)>.52f;
    {float up=clamp(c.up,.3f,1.f);slopeTan[id]=sqrtf(max(0.f,1-up*up))/up;}
    raw[id]=0;mask[id]=D3DCOLOR_XRGB(255,128,0);
@@ -1613,6 +1706,17 @@ static void drifts(){
      if(i+d.x<0||i+d.x>=N||j+d.y<0||j+d.y>=N)continue;
      auto& b=surface[id+d.x+d.y*N];
      if(known(b,x+d.x,y+d.y)&&b.hit&&(b.z>c.z+.33f||b.cover<c.cover-.22f))bank+=.24f;
+   }
+   // Raised landings and stair treads can share the pavement material.
+   // Carry the upper lip across one grid cell, without bridging a tall drop.
+   if(!c.roof&&c.cover>0&&i&&j&&i<N-1&&j<N-1){
+     for(int off:{-N-1,-N,-N+1,-1,1,N-1,N,N+1}){
+       const auto& b=surface[id+off];
+       float dz=b.z-c.z;
+       if(!b.hit||b.roof||b.cover<=0||abs(dz)<.075f||abs(dz)>.30f||min(c.up,b.up)<.72f)continue;
+       curbBlend[id]=1;
+       curbMin[id]=max(curbMin[id],max(0.f,dz)+.038f);
+     }
    }
    // Under a roof the wind blows snow in from the open side: a thin layer under a bus stop or
    // a canopy, bare floor deep under a large roof or a bridge.
@@ -1663,24 +1767,58 @@ static void drifts(){
      raw[id]=max(curbMin[id]*snow*fade*sat(depthScale),depth+curbBlend[id]*(sum/weight-groundZ[id]-depth));
    }else raw[id]=depth;
  }
+ // Limit snow gradients on the same floor. At drop-offs roll the lip down
+ // before the last vertex, so a diagonal retaining wall cannot create teeth.
+ for(int j=1;j<N-1;j++)for(int i=1;i<N-1;i++){
+   int k=j*N+i;
+   if(!good[k]||raw[k]<.06f)continue;
+   for(int off:{-N-1,-N,-N+1,-1,1,N-1,N,N+1}){
+     int b=k+off;
+     if(!good[b]||(groundZ[k]-groundZ[b]>.32f&&broken(k,b))){
+       raw[k]=min(raw[k],.06f);break;
+     }
+   }
+ }
+ // Holes and steps: the mesh stops at the last vertex before them, so it rolls
+ // down there. Do it before the gradient limit, which then turns a deep bank
+ // next to a wall or a ramp into a slope instead of a cliff one cell away.
+ for(int j=0;j<N;j++)for(int i=0;i<N;i++){
+   int id=j*N+i;rim[id]=false;if(!good[id])continue;
+   bool edge=i==0||j==0||i==N-1||j==N-1;
+   for(int dj=-1;dj<=1&&!edge;dj++)for(int di=-1;di<=1;di++){
+     int k=id+di+dj*N;if(!good[k]||abs(surface[k].z-surface[id].z)>.65f||broken(k,id)){edge=true;break;}
+   }
+   rim[id]=edge;
+   if(edge)raw[id]=min(raw[id]*.35f,.075f);
+ }
+ for(int pass:{1,-1}){
+   for(int y=1;y<N-1;y++)for(int x=1;x<N-1;x++){
+     int k=pass>0?y*N+x:N*N-1-y*N-x;
+     if(!good[k]||raw[k]<.26f)continue;
+     for(int off:{1,N,N+1,N-1}){
+       int b=k-pass*off;
+       if(!good[b]||abs(groundZ[b]-groundZ[k])>.31f)continue;
+       float cap=raw[b]+(off==1||off==N?.30f:.42f);
+       raw[k]=min(raw[k],cap);
+     }
+   }
+ }
  for(int j=0;j<N;j++)for(int i=0;i<N;i++){
    int id=j*N+i;if(!good[id])continue;
    auto& c=surface[id];
    float wx=(cx+i-R)*step,wy=(cy+j-R)*step;
    float dist=hypotf(wx-px,wy-py),fade=smooth((driftDistance-dist)/min(38.f,driftDistance*.32f));
    float depth=raw[id];
+
    // Fade out at holes and steps so the drift edge blends into the flat cover.
-   bool edge=i==0||j==0||i==N-1||j==N-1;
-   for(int dj=-1;dj<=1&&!edge;dj++)for(int di=-1;di<=1;di++){
-     int k=id+di+dj*N;if(!good[k]||abs(surface[k].z-c.z)>.65f||broken(k,id)){edge=true;break;}
-   }
+   bool edge=rim[id];
    float wear=1-((mask[id]>>16)&255)/255.f;
    // Surfaces only the rays know (server objects, platforms, floors under a canopy) have no flat
    // cover below the drift: keep a thin layer there instead of fading it out at the edges.
    float thin=!c.baked&&(c.cover>0||c.roof)?.92f*smooth(amount*8):0.f;
    float alpha=fade*max(edge?0.f:smooth(depth/.025f),thin)*(1-wear);
-   if(edge){depth=min(depth*.58f,.24f);alpha=fade*max(thin,smooth(depth/.025f))*(1-wear);}
-   if(!c.baked&&c.field>.9f)alpha=max(alpha,fade*smooth(amount*2));
+   if(edge)alpha=fade*max(thin,smooth(depth/.025f))*(1-wear);
+   if(!c.roof&&c.field>.9f)alpha=max(alpha,fade*smooth(amount*2));
    if(curbBlend[id]>0){
      depth=max(depth,curbMin[id]*snow*fade*sat(depthScale));
      alpha=max(alpha,fade*snow*curbBlend[id]*sat(depthScale));
@@ -1758,8 +1896,8 @@ struct Job {unsigned printEnd=0;unsigned run[4]{};float tips[4][2]{};float scale
 static Cell gridSnap[N*N];
 static Print printSnap[PRINTS];
 static Seg segSnap[SEGS];
-static Wade wadeSnap[WADES];
-static Body bodySnap[BODIES];
+static Wade wadeSnap[WADES+1];
+static Body bodySnap[BODIES+PREVIEW];
 static unsigned char residentSnap[65536];
 static Job job;
 static volatile LONG jobState=0;      // 0 idle, 1 building, 2 ready to upload
@@ -1952,6 +2090,7 @@ API void snow_fade(float dt){
 // texture data is kept and written back when the snow goes. Only textures found alive in the
 // game's TXD dictionaries in the same pass are touched.
 namespace {
+bool hedgeModel[65536]{};
 vector<int> treeModels;
 vector<string> treeNames;
 bool treesOn=true,treesBroken=false;
@@ -2045,28 +2184,27 @@ IDirect3DTexture9* rasterTexture(void* raster,void* vtbl,int* offset,int width){
 struct TreeTex {void* rw=nullptr;IDirect3DTexture9* tex=nullptr;vector<vector<uint8_t>> orig;float applied=0;uint32_t sig=0;bool seen=false,hedge=false;};
 vector<TreeTex> treeTex;
 void tintRGB(float& r,float& g,float& b,float w,bool hedge=false){
- if(hedge){
+ // Shared tree atlases contain both green foliage and brown or grey wood.
+ if(!hedge&&(g<=r+.012f||g<=b+.012f))return;
+ {
    // Preserve leaf contrast without carrying the original yellow-green chroma into snow.
    float lum=.65f+.34f*(.3f*r+.59f*g+.11f*b);
    r+=(lum*.86f-r)*w;g+=(lum*.93f-g)*w;b+=(lum-b)*w;
-   return;
  }
- float l=.3f*r+.59f*g+.11f*b,s=min(1.f,.86f+.38f*l);
- r+=(min(1.f,.96f*s)-r)*w;g+=(min(1.f,.98f*s)-g)*w;b+=(min(1.f,s)-b)*w;
 }
 uint16_t tint565(uint16_t c,float w,bool hedge=false){
  float r=((c>>11)&31)/31.f,g=((c>>5)&63)/63.f,b=(c&31)/31.f;tintRGB(r,g,b,w,hedge);
  return uint16_t((int(r*31+.5f)<<11)|(int(g*63+.5f)<<5)|int(b*31+.5f));
 }
 // Snow lies in clumps: a block weight from smooth noise over 8x8 texel cells.
-float clump(int bx,int by,float f){return f*clamp(.79f+.46f*noise(bx>>1,by>>1),0.f,1.f);}
+float clump(int bx,int by,float f){return f*(1-(1-f)*.21f*(1-noise(bx>>1,by>>1)));}
 void tintBlockDXT1(uint8_t* b,int bx,int by,float f,bool hedge=false){
  uint16_t c0=uint16_t(b[0]|b[1]<<8),c1=uint16_t(b[2]|b[3]<<8);uint32_t idx=b[4]|b[5]<<8|b[6]<<16|uint32_t(b[7])<<24;
  float w=hedge?f:clump(bx,by,f);bool four=c0>c1;
  uint16_t n0=tint565(c0,w,hedge),n1=tint565(c1,w,hedge);
  if(four){
    if(n0<n1){swap(n0,n1);idx^=0x55555555u;}
-   else if(n0==n1){if(n0<0xffff)n0++;else n1--;}
+   else if(n0==n1){if((n0&31)<31)n0++;else n1--; /* Never carry blue into green. */}
  }else if(n0>n1){
    // Three colours and transparent black: keep c0 <= c1, swap indices 0 and 1 only.
    swap(n0,n1);uint32_t m=0;
@@ -2141,9 +2279,9 @@ int treeCount=0,treeTinted=0;
 // target 0..1; budget: textures to (re)write in this call, <0 = all.
 void treeUpdate(float target,int budget){
  if(treesBroken||treeModels.empty()||!textureVtable)return;
- static FoundTex found[4096];
+ static FoundTex found[16384];
  memset(treeDiag,0,sizeof treeDiag);
- int n=readTreeTextures(treeModels.data(),int(treeModels.size()),found,4096);
+ int n=readTreeTextures(treeModels.data(),int(treeModels.size()),found,16384);
  if(n<0){treesBroken=true;treeTex.clear();treeDiag[7]=n;return;}
  treeDiag[2]=n;
  for(auto& t:treeTex)t.seen=false;
@@ -2162,7 +2300,11 @@ void treeUpdate(float target,int budget){
    TreeTex* e=nullptr;
    for(auto& t:treeTex)if(t.rw==found[i].rw&&t.tex==tex){e=&t;break;}
    if(!e){treeTex.push_back({});e=&treeTex.back();e->rw=found[i].rw;e->tex=tex;}
-   e->hedge=!_stricmp(found[i].name,"autosch_land_bush_1");
+   string name=found[i].name;
+   for(char& c:name)if(c>='A'&&c<='Z')c+=32;
+   e->hedge=name.find("bush")!=string::npos||name.find("hedge")!=string::npos||
+     name.find("leaf")!=string::npos||name.find("leaves")!=string::npos||
+     name=="birch_texture_1"||name=="pberk2"||name=="abies"||name=="abies3"||name=="vetvicky";
    e->seen=true;count++;
    // A reloaded texture (streamed out and in again) has its original data back.
    if(!e->orig.empty()&&e->applied>0&&currentSig(*e)!=e->sig){e->orig.clear();e->applied=0;}
@@ -2178,13 +2320,14 @@ void treeUpdate(float target,int budget){
 }
 }
 API int snow_trees(const char* path){
- treeModels.clear();treeNames.clear();treesBroken=false;
+ treeModels.clear();treeNames.clear();memset(hedgeModel,0,sizeof hedgeModel);treesBroken=false;
  if(!path)return -1;
  ResourceStream f(path,Asset::Trees);if(!f)return -1;
  char line[256];
  while(f.line(line,sizeof line)){
    char* e=line+strlen(line);while(e>line&&(e[-1]=='\n'||e[-1]=='\r'||e[-1]==' '))*--e=0;
    if(line[0]=='m'&&line[1]==' ')treeModels.push_back(atoi(line+2));
+   else if(line[0]=='h'&&line[1]==' '){int id=atoi(line+2);if(id>0&&id<65536)hedgeModel[id]=true;}
    else if(line[0]=='t'&&line[1]==' '&&line[2])treeNames.push_back(line+2);
  }
  if(!f.complete()){treeModels.clear();treeNames.clear();return -2;}
@@ -2293,10 +2436,10 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
    if(SUCCEEDED(dev->CreateTexture(4,4,1,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,&probe,nullptr))&&probe){textureVtable=*(void**)probe;probe->Release();}
  }
  {
-   // Trees whiten with the snow level, in 5% steps; a few textures per pass, twice a second.
+   // Trees whiten with the snow level, in 5% steps; a few textures per pass, including newly streamed hedges.
    static unsigned treeFrame=0;
    float t=treesOn?smooth((amount-.04f)/.76f):0.f;t=roundf(t*20)/20;
-   if(++treeFrame%30==0||(t!=treeTarget&&treeFrame%5==0)){treeTarget=t;treeUpdate(t,6);}
+   if(++treeFrame%12==0||(t!=treeTarget&&treeFrame%5==0)){treeTarget=t;treeUpdate(t,6);}
  }
  bool wantJob=false;
  if(!asyncBuild){if(stale())build();}

@@ -18,7 +18,7 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  snow_distance(200);assert(driftDistance==140);snow_distance(116);
  assert(snow_stream((string(getenv("GAME_ROOT"))+"/rodina/effectsPC.txd").c_str())==1);
  assert(snow_trees("../assets/RodinaSnow.trees")>0);
- for(int id:{10796,5024,14900})assert(find(treeModels.begin(),treeModels.end(),id)!=treeModels.end());
+ for(int id:{10796,5024,2653,14900,7079,12328,12567})assert(find(treeModels.begin(),treeModels.end(),id)!=treeModels.end());
  assert(find(treeNames.begin(),treeNames.end(),"autosch_bridge_wall_2")==treeNames.end());
  {
    alignas(4) BYTE car[0x700]{},frames[4][0x80]{};
@@ -32,7 +32,8 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    assert(snow_axles(unsigned(car),offsets)&&offsets[0]==-.88f&&offsets[3]==1.52f&&offsets[5]==-1.29f&&offsets[6]==.88f);
    puts("PASS wheel node offsets and fallback");
  }
- for(auto n:{"autosch_land_bush_1","pberk2","picea_abies1","vetvicky"})assert(find(treeNames.begin(),treeNames.end(),n)!=treeNames.end());
+ for(auto n:{"autosch_land_bush_1","pberk2","abies","vetvicky","birch_texture_1","fence_bush_tm_1","prop_vill_al_hedge","nvm_hedge","cot2_bush_1"})assert(find(treeNames.begin(),treeNames.end(),n)!=treeNames.end());
+ for(auto n:{"pberk","picea_abies1","bzelka1"})assert(find(treeNames.begin(),treeNames.end(),n)==treeNames.end());
  asyncBuild=false;easeSeconds=0;
  {
    // Server object from its collision: a 20x20 m grass floor, a roof slab over x 0..12.
@@ -45,6 +46,7 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    quad(-10,-10,10,10,0,true,9);quad(0,-12,12,12,4,false,8);quad(0,-12,12,12,4.2f,true,8);
    dynModels.push_back(m);
    DynObj o{9999,{1,0,0,0,1,0,0,0,1,100,100,50}};
+   auto wheel=o;wheel.model=17415;rebuildDyn({wheel});assert(dynVerts.empty());
    rebuildDyn({o});
    int open=0,shut=0,roof=0;
    for(auto& v:dynVerts){
@@ -61,7 +63,7 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    assert(c&&abs(c->z-50)<.01f&&c->cover>.9f);
    bool drift=false;for(auto& v:mesh)if(abs(v.x-94)<.5f&&abs(v.y-100)<.5f&&v.z>50.1f)drift=true;
    assert(drift);
-   snow_depth(2.5f);build();float hi=0;for(auto& v:mesh)hi=max(hi,v.z-50);snow_depth(1);build();float lo=0;for(auto& v:mesh)lo=max(lo,v.z-50);
+   snow_depth(2.5f);build();float hi=0;for(auto& v:mesh)if(v.x<99)hi=max(hi,v.z-50);snow_depth(1);build();float lo=0;for(auto& v:mesh)if(v.x<99)lo=max(lo,v.z-50);
    printf("Drift on the object %.2f m, depth 250%%: %.2f m\n",lo,hi);assert(hi>lo*1.8f);
    snow_stain(94,100,50,.3f);snow_stain(94.1f,100,50,.3f);assert(stains[0].amount>.59f&&stains[1].amount==0);
    dynVerts.clear();++dynVersion;dynModels.clear();
@@ -99,7 +101,26 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    winter::drive(car,m,nullptr,.016f,box);m.p.y=.25f;
    winter::drive(car,m,nullptr,.016f,box);assert(nextSeg==4);
    m.p.y=30;winter::drive(car,m,nullptr,.016f,box);assert(nextSeg==4);
-   winter::pause();assert(winter::trails.empty());
+   m.p.y=0;
+   winter::field<BYTE*>(car,0x460)=ped;
+   auto& v=winter::field<winter::Vec>(car,0x44);
+   winter::field<float>(car,0x8C)=1500;v={0,.3f,.02f};
+   for(auto& q:published)q={0,0};
+   sampleX=sampleY=0;depthReady=true;
+   winter::drive(car,m,ped,.016f,box);
+   m.p.y=.24f;winter::drive(car,m,ped,.016f,box);assert(v.y==.3f);
+   for(auto& q:published)q={0,.8f};
+   for(int i=0;i<30;i++){m.p.y+=.24f;winter::drive(car,m,ped,.016f,box);}
+   printf("Drift speed 15 -> %.2f m/s\n",v.y*50);
+   assert(v.y<.265f&&v.z==.02f);
+   float prev=v.y;winter::physics=false;winter::drive(car,m,ped,.016f,box);
+   assert(v.y==prev);winter::physics=true;
+   winter::trails.erase(ped);
+   winter::walk(ped,{0,0,1},true,.016f);winter::walk(ped,{0,.16f,1},true,.016f);
+   // The furrow ends at the feet; the cut ahead lives only in the live slot.
+   assert(nextWade&&abs(wades[(nextWade-1)%WADES].y1-.16f)<1e-4f);
+   assert(wades[WADES].strength>0&&wades[WADES].y1>.95f);
+   winter::pause();assert(winter::trails.empty()&&wades[WADES].strength==0);
    puts("PASS native footsteps, four wheel tracks and teleport rejection");
  }
  snow_reset();snow_mode(0,1);
@@ -343,6 +364,8 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
     uint32_t i0=three[4]|three[5]<<8|three[6]<<16|uint32_t(three[7])<<24,i1=a3[4]|a3[5]<<8|a3[6]<<16|uint32_t(a3[7])<<24;
     for(int t=0;t<16;t++)assert((((i0>>(2*t))&3)==3)==(((i1>>(2*t))&3)==3));
     memcpy(a3,three,8);memcpy(a4,four,8);}
+  float woodR=.4f,woodG=.25f,woodB=.1f;tintRGB(woodR,woodG,woodB,1);
+  assert(woodR==.4f&&woodG==.25f&&woodB==.1f);
   float r=.1f,g=.35f,b=.1f;tintRGB(r,g,b,1);assert(r>.6f&&g>.6f&&b>.6f);
   for(int k=0;k<40;k++){
     uint8_t hedge[8]={0xe0,0xff,0xe0,0x07,0,0,0,0};
@@ -352,7 +375,27 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
       assert((c&31)*2>((c>>5)&63)&&((c>>5)&63)>2*(c>>11));
     }
   }
+  for(int c=1;c<=65535;c++){
+    uint8_t block[8]={uint8_t(c),uint8_t(c>>8),uint8_t(c-1),uint8_t((c-1)>>8)};
+    tintBlockDXT1(block,0,0,1,true);
+    assert(mode(block)&&(block[0]&31)>=19&&(block[2]&31)>=19);
+  }
   puts("PASS tree tint blocks and cold hedge highlights");
+ }
+ // Roof 48 m in front of the player: no ray samples at this distance.
+ {
+   snow_reset();snow_mode(1,0);snow_tick(0,0,21,.016f,1);
+   Tile roof{};roof.id=70;roof.r=100;roof.hx=roof.hy=80;resident[70]=1;
+   DWORD c=D3DCOLOR_ARGB(255,140,150,255);
+   roof.v={{-60,-20,20.042f,c},{60,-20,20.042f,c},{60,20,20.042f,c},
+           {-60,-20,20.042f,c},{60,20,20.042f,c},{-60,20,20.042f,c}};
+   tiles.push_back(roof);regroup();cacheX=1000000;build();
+   int k=R*N+R+60;assert(good[k]&&surface[k].baked&&relief[k]>.035f);
+   float z=verts[k].z;
+   snow_tick(48,0,21,.016f,1);snow_sample(48,0,20,1,0,1);build();
+   assert(abs(verts[R*N+R].z-z)<.005f);
+   puts("PASS roof at 48 m before and after ray");
+   tiles.clear();resident[70]=0;snow_reset();snow_mode(1,0);snow_tick(0,0,1,.016f,1);
  }
  Tile grass{};grass.id=20;grass.r=200;grass.hx=grass.hy=100;resident[20]=1;
  DWORD green=D3DCOLOR_ARGB(255,255,150,255);
@@ -423,7 +466,7 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
   IDirect3DTexture9* tx=nullptr;assert(SUCCEEDED(dev->CreateTexture(16,16,0,0,D3DFMT_DXT1,D3DPOOL_MANAGED,&tx,nullptr)));
   D3DLOCKED_RECT lr{};DWORD lv=tx->GetLevelCount();
   for(DWORD l=0;l<lv;l++){tx->LockRect(l,&lr,nullptr,0);memset(lr.pBits,0x5a,lr.Pitch*max(1u,(16u>>l)/4));tx->UnlockRect(l);}
-  TreeTex t;t.tex=tx;assert(tintTexture(t,.9f)&&t.orig.size()==lv);
+  TreeTex t;t.tex=tx;t.hedge=true;assert(tintTexture(t,.9f)&&t.orig.size()==lv);
   tx->LockRect(0,&lr,nullptr,D3DLOCK_READONLY);bool changed=memcmp(lr.pBits,t.orig[0].data(),t.orig[0].size())!=0;tx->UnlockRect(0);
   assert(changed&&currentSig(t)==t.sig);
   assert(tintTexture(t,0));
@@ -540,6 +583,144 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  printf("Roof above empty / sheltered ground %06lx / %06lx\n",roofLit,roofShelter);
  assert(roofLit==roofShelter);
  int loaded=snow_load("../assets/RodinaSnow.bin");assert(loaded>1000000);
+ for(auto& t:tiles)assert(!wheelRide(t.id));
+ {
+   snow_reset();snow_mode(1,0);snow_depth(2);memset(resident,1,sizeof resident);
+   snow_tick(770,1544,12.84f,.016f,1);build();
+   auto atXY=[](float x,float y){return (int(roundf(y/step))-cy+R)*N+int(roundf(x/step))-cx+R;};
+   int platform=atXY(820,1544);
+   printf("Station approach at 50m: %.3f\n",groundZ[platform]);
+   assert(surface[platform].baked&&abs(groundZ[platform]-11.846f)<.01f);
+   float top=verts[platform].z;
+   snow_tick(819.9531f,1544.1925f,12.8447f,.016f,1);snow_sample(820,1544,11.846f,1,0,1);build();
+   assert(abs(verts[atXY(820,1544)].z-top)<.01f);
+   for(auto point:{pair<float,float>{622.3974f,795.2592f},{610.8682f,1494.9714f},{494.9153f,1488.3381f},{486.3754f,1516.4668f}}){
+     snow_tick(point.first,point.second,12.2f,.016f,1);build();
+     int count=0;float slope=0,lip=0;
+     for(int j=-10;j<=10;j++)for(int i=-10;i<=10;i++){
+       int k=(R+j)*N+R+i;if(!good[k]||!surface[k].baked)continue;
+       count++;
+       for(int b:{k-1,k+1,k-N,k+N})if(good[b]){
+         if(groundZ[k]-groundZ[b]>.65f)lip=max(lip,relief[k]);
+         if(abs(groundZ[k]-groundZ[b])<.25f)slope=max(slope,abs(relief[k]-relief[b]));
+       }
+     }
+     printf("Site %.1f %.1f samples %d lip %.3f gradient %.3f\n",point.first,point.second,count,lip,slope);
+     assert(count>100&&lip<.36f&&slope<.55f);
+     int k=R*N+R;assert(good[k]);float before=verts[k].z;
+     snow_sample(cx*step,cy*step,groundZ[k]+1.3f,1,0,3);build();
+     assert(abs(verts[k].z-before)<.01f);
+   }
+ }
+ // Auto school: keep the same ground across alternating collision and streaming samples.
+ {
+   snow_reset();snow_mode(1,0);snow_depth(2);easeSeconds=.45f;
+   memset(resident,1,sizeof resident);
+   auto tick=[](){snow_tick(483.7072f,1511.3044f,12,.1f,1);};
+   tick();build();
+   struct Probe{int k,x,y;float floor,z;DWORD alpha;};
+   vector<Probe> probes;
+   for(int j=-5;j<=5;j++)for(int i=-5;i<=5;i++){
+     int k=(R+j)*N+R+i;
+     if(good[k]&&surface[k].baked&&surface[k].cover>.46f)
+       probes.push_back({k,cx+i,cy+j,groundZ[k],verts[k].z,verts[k].color>>24});
+   }
+   float peak=0;int lost=0;
+   for(int t=0;t<16;t++){
+     tick();
+     for(auto p:probes){
+       int phase=(t+p.x+p.y)%4;
+       snow_sample(p.x*step,p.y*step,p.floor+(phase==2?1.2f:phase==1?.16f:0),
+         phase==3?0:1,0,phase==1?2:phase==2?3:1);
+     }
+     resident[11208]=streamVisible(modelGrace[11208],t%4!=2);
+     build();
+     for(auto p:probes){
+       if(!good[p.k]||!surface[p.k].baked||(verts[p.k].color>>24)<p.alpha)lost++;
+       peak=max(peak,abs(p.z-verts[p.k].z));
+     }
+   }
+   printf("Auto school: %zu probes x 16, lost %d, peak change %.5f m\n",probes.size(),lost,peak);
+   easeSeconds=0;resident[11208]=1;
+   if(probes.size()<20||lost||peak>.005f)return 41;
+   unsigned char grace=0;
+   assert(!streamVisible(grace,false)&&streamVisible(grace,true));
+   assert(streamVisible(grace,false)&&streamVisible(grace,false)&&!streamVisible(grace,false));
+ }
+ // Auto school: jumping or standing on crates must not swap the ground and the
+ // bridge 15316 above it, neither in the map layers nor through roof rays.
+ {
+   alignas(4) BYTE ped[0x7C4]{};winter::footing={};
+   auto at=[&](bool standing,float z){ped[0x46C]=standing;return winter::steadyZ(ped,nullptr,{483.7072f,1511.3044f,z});};
+   assert(at(true,12)==12&&at(false,13.4f)==12&&at(false,11.6f)==11.6f&&at(true,12.5f)==12.5f&&at(false,60)==60);
+   winter::footing={};
+   int changed=0,samples=0,stacks=0;float peak=0;
+   for(auto point:{pair<float,float>{483.7072f,1511.3044f},{486.3754f,1516.4668f}}){
+     snow_reset();snow_mode(1,0);snow_depth(2);memset(resident,1,sizeof resident);
+     snow_tick(point.first,point.second,12.18f,.016f,1);build();
+     vector<float> floor(groundZ,groundZ+N*N);
+     // First rays from the ground, then the reference picture.
+     for(int j=-20;j<=20;j++)for(int i=-20;i<=20;i++)snow_sample((cx+i)*step,(cy+j)*step,floor[(R+j)*N+R+i],1,0,1);
+     build();
+     vector<float> top(N*N);vector<char> shown(N*N);
+     for(int k=0;k<N*N;k++){top[k]=verts[k].z;shown[k]=good[k]&&(verts[k].color>>24)>0;}
+     int t=0;
+     for(float z:{13.2f,14.1f,12.6f,15.5f,13.2f,12.18f,16.8f,13.f}){
+       snow_tick(point.first,point.second,z,0,1);
+       // Rays from the new height: where the map has a deck over the ground,
+       // over the deck or dropped under it to the ground.
+       for(int j=-20;j<=20;j++)for(int i=-20;i<=20;i++){
+         int k=(R+j)*N+R+i;if(!shown[k])continue;
+         auto& low=lower[(cy+j-cacheY+P)*W+cx+i-cacheX+P];
+         bool deck=low.model&&floor[k]-low.z>=.32f,roof=deck&&(t+i+j)%2;samples++;stacks+=deck;
+         snow_sample((cx+i)*step,(cy+j)*step,roof?low.z:floor[k],1,roof,1);
+       }
+       build();t++;
+       for(int j=-20;j<=20;j++)for(int i=-20;i<=20;i++){
+         int k=(R+j)*N+R+i;if(shown[k])peak=max(peak,abs(top[k]-verts[k].z));
+         if(shown[k]!=(good[k]&&(verts[k].color>>24)>0)||(shown[k]&&abs(top[k]-verts[k].z)>.01f)){
+           changed++;
+         }
+       }
+     }
+   }
+   printf("Auto school bridge: player 12.2..16.8 m, %d ray samples (%d over a deck), cells changed %d, peak %.4f m\n",samples,stacks,changed,peak);
+   if(changed)return 43;
+ }
+ // Drive into the actual auto-school lawn using published mesh samples.
+ {
+   auto runCar=[](bool physics,bool driver){
+     snow_reset();snow_mode(1,0);snow_depth(2);memset(resident,1,sizeof resident);
+     winter::physics=physics;winter::trails.clear();
+     alignas(4) BYTE car[0xA18]{},ped[0x7C4]{};
+     winter::field<unsigned short>(car,0x22)=400;
+     winter::field<BYTE*>(car,0x460)=driver?ped:nullptr;
+     auto& v=winter::field<winter::Vec>(car,0x44);v={0,.3f,0};
+     winter::field<float>(car,0x8C)=1500;
+     winter::Matrix m{};m.r.x=m.f.y=m.u.z=1;m.p={484,1511.3f,11.65f};
+     float box[]={-1,-2,-.5f,1,2,1},peak=0,cut=0;
+     for(int i=0;i<=30;i++){
+       snow_tick(m.p.x,m.p.y,m.p.z,.016f,1);
+       if(i%3==0)build();
+       float before=snow_depth_at(m.p.x,m.p.y+2.45f,11.15f);
+       winter::drive(car,m,ped,.016f,box);
+       peak=max(peak,winter::resistance.depth);
+       if(i==1){
+         build();cut=before-snow_depth_at(m.p.x,m.p.y+2.45f,11.15f);
+       }
+       m.p.y+=v.y*50*.016f;
+     }
+     printf("Auto school physics %d driver %d speed %.3f peak %.3f hood cut %.3f\n",physics,driver,v.y*50,peak,cut);
+     assert(cut>.25f&&peak>.5f&&winter::resistance.lead>0);
+     float speed=v.y*50;v={};
+     winter::drive(car,m,ped,.016f,box);
+     for(int k=0;k<PREVIEW;k++)assert(bodies[BODIES+k].strength==0);
+     winter::trails.clear();winter::physics=true;
+     return speed;
+   };
+   float off=runCar(false,true),passenger=runCar(true,false),on=runCar(true,true);
+   if(abs(off-15.f)>.001f||abs(passenger-15.f)>.001f||on>=9)return 42;
+ }
  // Arz yards: actual RS06 triangles under the two reported locations.
  {
    snow_reset();snow_mode(1,0);snow_depth(2);
@@ -571,6 +752,22 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    }
    printf("Diagonal curb: %d misses / 201, top %.3f..%.3f\n",missed,lowest,highest);
    if(missed)return 33;
+   auto checkEdge=[&](float px,float py,float x,float y,float X,float Y,float top){
+     snow_tick(px,py,12.3f,.016f,1);build();
+     float low=100;
+     for(int i=0;i<=200;i++)low=min(low,sampleTop(x+(X-x)*i/200,y+(Y-y)*i/200));
+     printf("Edge %.2f %.2f minimum %.3f expected %.3f\n",px,py,low,top);
+     if(low<top)exit(34);
+   };
+   checkEdge(130.5162f,1139.8365f,133.4f,1131.07f,136.04f,1143.89f,11.153f);
+   checkEdge(-33.2403f,1036.0289f,-38.342f,1033.806f,-38.686f,1035.853f,11.237f);
+   checkEdge(-110.9294f,947.723f,-110.74f,947.09f,-113.99f,948.3f,11.35f);
+   snow_tick(8.9527f,1072.3584f,10.7836f,.016f,1);build();
+   assert(surface[center].field>.99f);
+   view._41=-8.9527f;view._42=-1072.3584f;view._43=19;dev->SetTransform(D3DTS_VIEW,&view);
+   DWORD grassPixel=roadPixel(0xff00ff00);
+   assert((grassPixel&255)&&grassPixel==roadPixel(0xff000000));
+   snow_tick(144.8459f,1079.3994f,13.2551f,.016f,1);build();
    vector<pair<pair<int,int>,float>> fixed;
    for(int j=-5;j<=5;j++)for(int i=-8;i<=8;i++){
      int k=center+i+j*N;if(!good[k]||!surface[k].baked)continue;

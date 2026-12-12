@@ -29,6 +29,8 @@ bool enabled=false, loaded=false, physics=true;
 int ticks=0,steps=0,hits=0;
 float cover=0,fall=0,credit=0;
 Vec playerPos{};
+struct Resistance {bool vehicle=false,driver=false;float depth=0,decel=0,lead=0;};
+Resistance resistance;
 string climate="normal";
 struct Jet {bool on=false,word=false; float time=0,next=.9f; Matrix start{}; int index=0;};
 Jet jet;
@@ -40,8 +42,20 @@ void message(const char* fmt,...){
     if(auto chat=field<void*>(samp,0x26E8C8))
         reinterpret_cast<void(__thiscall*)(void*,DWORD,const char*)>(samp+0x679F0)(chat,0xFFA6E8FF,buf);
 }
+// Height the snow grid is built around. A jump or a knock-back must not
+// move it: the choice between stacked map layers (ground under a ramp)
+// and the roof test of the rays depend on it.
+struct Footing {float z=NAN;Vec last{};};
+Footing footing;
+float steadyZ(BYTE* player,BYTE* car,Vec p){
+    bool grounded=car||((field<BYTE>(player,0x46C)&1)&&!(field<BYTE>(player,0x46D)&1));
+    float dx=p.x-footing.last.x,dy=p.y-footing.last.y;
+    if(!isfinite(footing.z)||grounded||p.z<footing.z||p.z-footing.z>30||dx*dx+dy*dy>2500)footing.z=p.z;
+    footing.last=p;
+    return footing.z;
+}
 void pause(){
-    trails.clear();jet={};snow_jet(nullptr);credit=0;
+    footing={};trails.clear();jet={};snow_jet(nullptr);snow_wade_lead(0,0,0,0,0,0);credit=0;
 }
 void stop(){
     pause();enabled=false;cover=fall=0;climate="normal";ticks=steps=hits=0;
@@ -73,7 +87,8 @@ void __cdecl command(const char* arg){
         snow_stats(&calls,&buffers,&rebuilds);snow_timing(ms);
         int trees=snow_trees_state(&tinted),objects=snow_objects_state(&tris);
         message("Native %s | %s | %.1f%% | rate %.2f | hits %d | steps %d",enabled?"on":"off",climate.c_str(),cover*100,fall,hits,steps);
-        message("Drawn %d | calls %d | buffers %d | render %.2f ms | rebuild %.2f ms",lastResult,calls,buffers,ms[1],ms[0]);
+        message("Drawn %d | calls %d | buffers %d | render %.2f ms | rebuild %.2f ms | tracks %.0f ms",lastResult,calls,buffers,ms[1],ms[0],snow_delay());
+        if(resistance.vehicle)message("Driver %s | depth %.2f m | brake %.2f m/s^2 | lead %.2f m",resistance.driver?"yes":"no",resistance.depth,resistance.decel,resistance.lead);
         message("Trees %d/%d | server objects %d (%d tris) | physics %s",tinted,trees,objects,tris,physics?"on":"off");return;
     }
     if(s=="here"){
@@ -130,10 +145,13 @@ void registerCommands(){
 }
 struct Hit {Vec p;float pad;Vec normal;float pad2;DWORD first;BYTE surface,part,light,pad3;float depth;};
 static_assert(sizeof(Hit)==44);
-bool ray(Vec from,Vec to,Hit& h){
+bool ray(Vec from,Vec to,Hit& h,bool& foliage){
     void* entity=nullptr;
     using Cast=bool(__cdecl*)(const Vec&,const Vec&,Hit&,void*&,bool,bool,bool,bool,bool,bool,bool,bool);
-    return reinterpret_cast<Cast>(0x56BA00)(from,to,h,entity,true,false,false,true,true,false,false,false);
+    bool ok=reinterpret_cast<Cast>(0x56BA00)(from,to,h,entity,true,false,false,true,true,false,false,false);
+    unsigned id=ok&&entity?field<unsigned short>((BYTE*)entity,0x22):0;
+    foliage=hedgeModel[id];
+    return ok&&!wheelRide(id);
 }
 void sample(Vec p){
     float xy[2];credit=min(2.7f,credit+.9f);
@@ -142,11 +160,12 @@ void sample(Vec p){
         if(!fresh&&!snow_query(xy,ticks%2?1:2))break;
         double before=clockMs();
         Hit h{},under{};float x=xy[0],y=xy[1];Vec low{x,y,p.z-12};
-        if(ray({x,y,p.z+60},low,h)){
-            bool roof=h.p.z>p.z+1.1f&&ray({x,y,p.z+1.1f},low,under);
+        bool foliage=false,below=false;
+        if(ray({x,y,p.z+60},low,h,foliage)){
+            bool roof=h.p.z>p.z+1.1f&&ray({x,y,p.z+1.1f},low,under,below);
             if(roof)h=under;
             int m=h.surface;
-            snow_sample(x,y,h.p.z,h.normal.z,roof,m>=1&&m<=4?1:m>=9&&m<=20?2:0);hits++;
+            snow_sample(x,y,h.p.z,h.normal.z,roof,(foliage||below)?3:m>=1&&m<=4?1:m>=9&&m<=20?2:0);hits++;
         }else snow_sample(x,y,0,0,0,0);
         credit-=float(clockMs()-before);
         if(!fresh)break;
@@ -215,11 +234,15 @@ void walk(BYTE* e,Vec p,bool own,float dt){
     }
     Vec f=p-t.furrow;float len=f.length();
     if(len>=(own?.045f:.12f)){
-        float lead=own&&dt>0?min({.76f,max(0.f,min(10.f,d/dt)-1.6f)*min(.105f,.054f+snow_delay()*.001f)+.12f,max(0.f,1.98f-len)}):0.f;
+        float speed=own&&dt>0?min(11.f,max(d/dt,field<Vec>(e,0x44).length()*50)):0;
+        // Cut ahead by the distance run while the drift is rebuilt; follow the
+        // measured delay of this PC, so the snow gives way under the feet at once.
+        float lead=own?min(1.2f,.12f+speed*clamp(.055f+snow_delay()*.001f,.08f,.15f)):0;
         Vec q=p+f*(lead/len);
-        snow_wade(t.furrow.x,t.furrow.y,q.x,q.y,p.z-1,t.path);
+        snow_wade(t.furrow.x,t.furrow.y,p.x,p.y,p.z-1,t.path);
+        if(own)snow_wade_lead(p.x,p.y,q.x,q.y,p.z-1,t.path+len);
         t.path+=len;t.furrow=p;
-    }
+    }else if(own&&d<.002f)snow_wade_lead(0,0,0,0,0,0);
     t.p=p;t.left-=d;
 }
 struct Pool {BYTE* data;BYTE* flags;int size;};
@@ -260,6 +283,10 @@ bool plough(Trail& t,const Matrix& car,float floor){
     t.edge=p;t.axis=r;t.cut=true;return true;
 }
 void drive(BYTE* e,const Matrix& m,BYTE* driver,float dt,const float* box=nullptr){
+    if(driver){
+        if(resistance.lead>0)++changes;
+        resistance={true,field<BYTE*>(e,0x460)==driver};clearPreview();
+    }
     int type=field<int>(e,0x590),id=field<unsigned short>(e,0x22);
     if(type==3||type==4||type==5||type==7||type==8||id<=0||id>=20000)return;
     bool rail=type==6,own=driver!=nullptr;
@@ -278,27 +305,58 @@ void drive(BYTE* e,const Matrix& m,BYTE* driver,float dt,const float* box=nullpt
     float width=rail?.09f:clamp(w*.08f,.115f,.205f);
     float floor=m.p.z+bottom;
     bool cutting=!rail&&!blades.empty()&&plough(t,m,floor);
-    float gap=rail?clamp(len*.25f,1.f,5.f):own?clamp(len*.05f,.25f,1.f):clamp(len*.1f,.45f,3.f);
+    float gap=rail?clamp(len*.25f,1.f,5.f):own?clamp(len*.025f,.10f,.35f):clamp(len*.1f,.45f,3.f);
     if(!cutting&&(!t.valid||(m.p-t.body).length()>=gap||abs(m.p.z-t.body.z)>.5f)){
         float xf[12];memcpy(xf,&m.p,12);memcpy(xf+3,&m.r,12);memcpy(xf+6,&m.f,12);memcpy(xf+9,&m.u,12);
-        snow_body(id,box,xf,rail);t.body=m.p;
+        if(snow_body(id,box,xf,rail)>0&&own&&!rail)contact();
+        t.body=m.p;
     }
     Vec delta=m.p-t.p;float d=delta.length();
     auto& velocity=field<Vec>(e,0x44);
     float speed=min(36.f,velocity.length()*50);
-    if(own&&physics&&!rail&&t.valid&&field<BYTE*>(e,0x460)==driver&&d>.003f&&d<9&&dt>0&&speed>.01f){
-        Vec dir=delta*(1/d);float h=0;
+    if(own&&!rail&&t.valid&&d<9&&dt>0&&speed>.01f){
+        Vec dir=velocity*(1/velocity.length());dir.z=0;
+        // Sweep the live underbody through the latency interval. These slots
+        // never enter the history of compressed snow or the spatial bins.
+        float lead=cutting?0.f:min(2.4f,speed*clamp(.045f+snow_delay()*.001f,.065f,.145f));
+        if(lead>.025f&&abs(velocity.z)<.15f&&m.u.z>.55f){
+            int shape=makeShape(id,box,0);
+            if(shape>=0){
+                int count=clamp(int(ceilf(lead/.8f)),1,PREVIEW);
+                for(int j=1;j<=count;j++){
+                    float distance=lead*j/count;
+                    Vec pos=m.p+dir*distance;
+                    pos.z+=distance*clamp(velocity.z/velocity.length(),-.35f,.35f);
+                    Body& b=bodies[BODIES+j-1];
+                    memcpy(b.o,&pos,12);memcpy(b.r,&m.r,12);memcpy(b.f,&m.f,12);memcpy(b.u,&m.u,12);
+                    b.shape=shape;b.strength=1;
+                }
+                resistance.lead=lead;contact();
+            }
+        }
+        float reach=cutting?3.8f:max(axle+.68f,(dir.x*m.f.x+dir.y*m.f.y>=0?box[4]:-box[1])+.35f)+resistance.lead;
+        float h=0;
         for(int i=-1;i<=1;i++){
-            Vec q=m.p+dir*(cutting?3.8f:axle+.68f)+Vec{dir.y,-dir.x,0}*(i*half);
+            Vec q=m.p+dir*reach+Vec{dir.y,-dir.x,0}*(i*half);
             h+=snow_depth_at(q.x,q.y,floor)*density(q)/3;
         }
-        float load=1-expf(-max(0.f,h-.14f)*half*(cutting?1.35f:1.05f));
-        t.drag+=(load-t.drag)*(1-expf(-dt/(load>t.drag?1.65f:.24f)));
+        resistance.depth=h;
+        // t.drag: snow depth in front of the bumper, smoothed. A drag force
+        // alone is cancelled by engine thrust (soft steering, same speed), so
+        // the depth sets a speed limit and the brake holds the car to it.
+        float load=physics&&resistance.driver?max(0.f,h-.06f)*(cutting?.75f:1.f):0;
+        if(!physics||!resistance.driver)t.drag=0;
+        t.drag+=(load-t.drag)*(1-expf(-dt/(load>t.drag?.10f:.35f)));
         float mass=max(350.f,field<float>(e,0x8C));
-        float accel=t.drag*(.32f+.033f*speed)*min(1.4f,1500/mass);
-        float k=1-dt*min(.9f,accel)/(speed+3);
+        float heavy=clamp(sqrtf(mass/1500),.8f,1.6f);
+        float limit=2.8f+33*expf(-4.2f*t.drag/heavy);
+        float now=velocity.length()*50;
+        float accel=t.drag>.005f?min(14.f,(now>limit?(now-limit)*3.5f+3:0)+t.drag*(1.5f+.12f*now)/heavy):0;
+        float k=now>.01f?max(.05f,1-dt*accel/now):1;
+        float before=velocity.length();
         velocity.x*=k;velocity.y*=k;
-    }
+        resistance.decel=(before-velocity.length())*50/dt;
+    }else t.drag=0;
     float points[8];bool real=!rail&&snow_axles(unsigned(e),points);
     for(int i=0;i<4;i++){
         Vec q=m.at(real?points[i*2]:i<2?-half:half,real?points[i*2+1]:i%2?axle:-axle,bottom);
@@ -398,7 +456,7 @@ void refresh(IDirect3DDevice9* device){
     }
     static unsigned ids[65536];int n=0;
     auto mask=snow_models(eye.x,eye.y,eye.z,ids,&n);
-    for(int i=0;i<n;i++)mask[ids[i]]=residentModel(ids[i]);
+    for(int i=0;i<n;i++)mask[ids[i]]=streamVisible(modelGrace[ids[i]],residentModel(ids[i]));
 }
 IDirect3DDevice9* update(){
     static unsigned check=0,previous=0;
@@ -414,15 +472,16 @@ IDirect3DDevice9* update(){
     }
     if(global<BYTE>(0xB7CB48)||global<BYTE>(0xB7CB49))return device;
     Vec p=playerPos;
-    float hour=global<BYTE>(0xB70153)+global<BYTE>(0xB70152)/60.f;
-    cover=snow_tick(p.x,p.y,p.z,dt,.44f+.56f*sat(min(hour-5,21-hour)*.5f));
-    if(fall<0&&cover<=0){stop();return nullptr;}
-    ticks++;sample(p);snow_fade(dt);
     auto car=reinterpret_cast<BYTE*(__cdecl*)(int,bool)>(0x56E0D0)(-1,false);
+    Vec anchor{p.x,p.y,steadyZ(player,car&&matrix(car)?car:nullptr,p)};
+    float hour=global<BYTE>(0xB70153)+global<BYTE>(0xB70152)/60.f;
+    cover=snow_tick(anchor.x,anchor.y,anchor.z,dt,.44f+.56f*sat(min(hour-5,21-hour)*.5f));
+    if(fall<0&&cover<=0){stop();return nullptr;}
+    ticks++;sample(anchor);snow_fade(dt);
     updateJet(*matrix(player),dt,car!=nullptr);
     if(ticks%2==1)findBlades();
-    if(car&&matrix(car)){trails.erase(player);drive(car,*matrix(car),player,dt);}
-    else walk(player,p,true,dt);
+    if(car&&matrix(car)){trails.erase(player);snow_wade_lead(0,0,0,0,0,0);drive(car,*matrix(car),player,dt);}
+    else {if(resistance.vehicle){clearPreview();resistance={};++changes;}walk(player,p,true,dt);}
     if(!(ticks%2)){nearby(true,car);nearby(false,player);}
     if(ticks%15==1){
         refresh(device);

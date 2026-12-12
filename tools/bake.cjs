@@ -14,6 +14,21 @@ function parse(name){
  if(pos+nv*12>i+u(i-8))throw Error(name);
  let tex=children(one(g,8),7).map(m=>{let t=one(m,6);if(!t)return '';let p=one(t,2);return b.toString('latin1',p+12,p+12+u(p+4)).split('\0')[0].toLowerCase()});
  let pts=[];for(let j=0;j<nv;j++){let p=pos+12*j,x=v(p),y=v(p+4),z=v(p+8);pts.push([0,4,8].map(k=>v(frame+k)*x+v(frame+k+12)*y+v(frame+k+24)*z+v(frame+k+36)))}
+ // Some DFFs store material zero on every legacy face. Prefer the actual
+ // RenderWare triangle list when all splits and vertex indices are complete.
+ let mesh=one(one(g,3),1294),splits=[];
+ if(mesh!=null&&u(mesh+12)===0&&u(mesh+20)===nt*3){
+   let p=mesh+24,end=mesh+12+u(mesh+4);
+   for(let j=0;j<u(mesh+16)&&p+8<=end;j++){
+     let count=u(p),mat=u(p+4);p+=8;
+     if(count%3||mat>=tex.length||p+count*4>end)break;
+     for(let k=0;k<count;k+=3,p+=12){
+       let a=pts[u(p)],b=pts[u(p+4)],c=pts[u(p+8)];
+       if(a&&b&&c)splits.push([a,b,c,tex[mat]]);
+     }
+   }
+ }
+ if(splits.length===nt){for(let face of splits)out.push(face);continue}
  for(let j=0;j<nt;j++){let p=faces+j*8;out.push([pts[s(p+2)],pts[s(p)],pts[s(p+6)],tex[s(p+4)]||''])}
  }return out
 }
@@ -36,7 +51,7 @@ function add(a,b,c,kind,mat,name,group){
  }
  let dx=-1611.4-a[0],dy=-450.57-a[1],h=(dx*v-dy*u)/nz,k=(dy*x-dx*y)/nz;
  if(h>=0&&k>=0&&h+k<=1)here.push([name,mat,kind,a[2]+h*z+k*w]);
- let key=seen.size;
+  let key=seen.size;
  let tile=chunks.get(key);if(!tile){tile=[];tile.id=modelId;tile.parent=parentId;tile.origin=origin;if(parentId)lods++;chunks.set(key,tile)}
  let shade=Math.round(128+100*(-nx*.53+ny*.52+nz*.23)/l);
  let packed=(kind<<16)|(shade<<8)|Math.round(255*nz/l);
@@ -59,6 +74,8 @@ for(let match of fs.readFileSync(root+'/rodina/gta.dat','latin1').matchAll(/^IPL
  }
  for(let ar of instances){
  let name=ar[1].toLowerCase()+'.dff';
+ // An animated wheel and its proxy enclose empty air between the rims.
+ if(/^(lod)?(park_wheel|easter_ferris|ferris)/.test(name))continue;
  parentId=parents.get(ar)||0;
  if(ar.length<11||(+ar[2]&255)||(!parentId&&/^lod|_lod|^l[o0]d/.test(name))||/stolb|_wire|_tree|sign_|_lamp|^fonar/.test(name))continue;
  if(!files.has(name)){miss.add(name);continue}
@@ -75,12 +92,13 @@ for(let match of fs.readFileSync(root+'/rodina/gta.dat','latin1').matchAll(/^IPL
  }
  for(let [a,b,c,m] of cache.get(name)){
  if(/water|glass|window|shadow|railtrack|railway|^rail|^sky|bush|leaf|leav|foliage|fence|branch|bark|flower|(?<!t_)grate|light|alpha|zabor|_tree/.test(m))continue;
- let road=!/dirt|grass|trava|gazon|soil|ground|mud/.test(m)&&/asph|asf|road|wolv_dr|tarmac|highway|dorog|pavement|paving|sidewalk|tro[t?]|track|gravel|rail/.test(m);
+ let road=!/dirt|grass|trava|gazon|soil|ground|mud/.test(m)&&/asph|asf|road|wolv_dr|tarmac|highway|dorog|pavement|paving|sidewalk|tro[t?]|track|gravel|brusch|bruschat|stairs|steps|rail/.test(m);
  let grass=/gras|land|^les$|ground|sand|mud|soil|rock|stone|cliff|dirt|trava|field|earth|gazon|grnt|trav|sneg|graw|pesc|pesok|parkway/.test(m);
- let roof=/roof|krish|krysh|krisha|cherepic|shifer/.test(m);
+ let roof=/roof|krish|krysh|krisha|cherepic|shifer|krovlya|krovla/.test(m);
+ let tread=/(^|_)(marb(le)?|mramor|stair(s)?|steps?|stupen)(_|$)/.test(m);
  if(roof)roofs++;
- if(!parentId&&!roof&&!terrain&&!road&&!grass&&!/roof|krish|krysh|concr|beton|plita|tile|brick|bord|pave|pltk|plitk|cement/.test(m))continue;
- add(transform(a),transform(b),transform(c),roof?140:road?65:grass?255:(terrain||parentId)?205:120,m,name,group)
+ if(!parentId&&!roof&&!tread&&!terrain&&!road&&!grass&&!/roof|krish|krysh|concr|beton|plita|tile|brick|bord|pave|pltk|plitk|cement/.test(m))continue;
+ add(transform(a),transform(b),transform(c),roof?140:tread?145:road?65:grass?255:(terrain||parentId)?205:120,m,name,group)
  }
  }}
 console.log({lods,roofs},stats,'triangles',count,'tiles',chunks.size,'miss',miss.size,[...miss].slice(0,8),'at player',here);
