@@ -131,6 +131,103 @@ void __cdecl command(const char* arg){
 void __cdecl pissCommand(const char* arg){command(arg && !_stricmp(arg,"anton")?"piss anton":"piss");}
 }
 #include "light.inl"
+// /rfps: frame counter in the middle of the screen, to compare the game with
+// the snow on and off. Seven-segment digits from plain quads: no fonts, no
+// game addresses. Green while the snow runs, white while it is off.
+namespace hud {
+bool on=false;
+IDirect3DStateBlock9* state=nullptr;
+struct Meter {double last=0,start=0,sum=0,worst=0;int frames=0;float fps=0,avg=0,peak=0;} meter;
+void lost(){if(state)state->Release();state=nullptr;}
+void tick(){
+    double now=clockMs();auto& m=meter;
+    if(m.last>0){double d=now-m.last;if(d<1000){m.frames++;m.sum+=d;m.worst=max(m.worst,d);}}
+    m.last=now;if(!m.start)m.start=now;
+    if(now-m.start>=500&&m.frames&&m.sum>0){
+        m.fps=float(m.frames*1000.0/m.sum);m.avg=float(m.sum/m.frames);m.peak=float(m.worst);
+        m.frames=0;m.sum=m.worst=0;m.start=now;
+    }
+}
+struct V {float x,y,z,w;DWORD c;};
+void quad(vector<V>& v,float x0,float y0,float x1,float y1,DWORD c){
+    v.insert(v.end(),{{x0,y0,0,1,c},{x1,y0,0,1,c},{x0,y1,0,1,c},{x1,y0,0,1,c},{x1,y1,0,1,c},{x0,y1,0,1,c}});
+}
+// Segments a..g in bits 0..6. Letters F, P, S for the label.
+constexpr uint8_t DIGITS[10]={0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
+float glyph(vector<V>& v,float x,float y,float h,uint8_t mask,DWORD c){
+    float w=h*.52f,t=max(2.f,h*.13f),m=y+h*.5f;
+    if(mask&1)quad(v,x+t,y,x+w-t,y+t,c);
+    if(mask&2)quad(v,x+w-t,y+t,x+w,m,c);
+    if(mask&4)quad(v,x+w-t,m,x+w,y+h-t,c);
+    if(mask&8)quad(v,x+t,y+h-t,x+w-t,y+h,c);
+    if(mask&16)quad(v,x,m,x+t,y+h-t,c);
+    if(mask&32)quad(v,x,y+t,x+t,m,c);
+    if(mask&64)quad(v,x+t,m-t*.5f,x+w-t,m+t*.5f,c);
+    return w+h*.2f;
+}
+// Glyph masks for a number with `decimals` digits after the point (dot = 0x80).
+string masks(float value,int decimals){
+    char buf[32];snprintf(buf,sizeof buf,"%.*f",decimals,max(0.f,min(value,9999.f)));
+    string out;
+    for(char* p=buf;*p;p++){
+        if(*p=='.'){if(!out.empty())out.back()=char(out.back()|0x80);}
+        else out+=char(DIGITS[*p-'0']);
+    }
+    return out;
+}
+float width(const string& g,float h){float w=0;for(char c:g){(void)c;w+=h*.72f;}return w-h*.2f;}
+float text(vector<V>& v,float x,float y,float h,const string& g,DWORD c){
+    for(char ch:g){
+        uint8_t mask=uint8_t(ch);
+        float step=glyph(v,x,y,h,mask&0x7F,c);
+        if(mask&0x80){float t=max(2.f,h*.13f);quad(v,x+step-h*.17f,y+h-t,x+step-h*.17f+t,y+h,c);}
+        x+=step;
+    }
+    return x;
+}
+void draw(){
+    if(!on)return;
+    tick();
+    auto dev=winter::global<IDirect3DDevice9*>(0xC97C28);
+    if(!dev||meter.fps<=0)return;
+    D3DVIEWPORT9 vp{};if(FAILED(dev->GetViewport(&vp))||vp.Width<64)return;
+    if(!state&&FAILED(dev->CreateStateBlock(D3DSBT_ALL,&state))){state=nullptr;return;}
+    if(FAILED(state->Capture()))return;
+    bool snow=winter::enabled;
+    DWORD main=snow?0xff6dff7a:0xffffffff,dim=snow?0xffb6ffbd:0xffd8d8d8,warn=0xffffb040;
+    float h=max(24.f,vp.Height*.055f),lh=h*.5f;
+    static const string label={char(0x71),char(0x73),char(0x6D)};
+    string big=masks(meter.fps,0),avg=masks(meter.avg,1),peak=masks(meter.peak,1);
+    float w1=width(big,h)+h*.4f+width(label,lh),w2=width(avg,lh)+lh*1.2f+width(peak,lh);
+    float wide=max(w1,w2),cx=vp.X+vp.Width*.5f,top=vp.Y+vp.Height*.5f-h-lh*.9f;
+    vector<V> v;v.reserve(1200);
+    quad(v,cx-wide*.5f-h*.35f,top-h*.3f,cx+wide*.5f+h*.35f,top+h+lh*1.6f+h*.3f,0x90000000);
+    float x=cx-w1*.5f;
+    x=text(v,x,top,h,big,main);
+    text(v,x+h*.2f,top+h-lh,lh,label,main);
+    x=cx-w2*.5f;float y=top+h+lh*.6f;
+    x=text(v,x,y,lh,avg,dim);
+    text(v,x+lh*1.0f,y,lh,peak,warn);
+    dev->SetVertexShader(nullptr);dev->SetPixelShader(nullptr);dev->SetTexture(0,nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE);
+    dev->SetRenderState(D3DRS_ZENABLE,FALSE);dev->SetRenderState(D3DRS_ZWRITEENABLE,FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE,FALSE);dev->SetRenderState(D3DRS_SCISSORTESTENABLE,FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE);dev->SetRenderState(D3DRS_LIGHTING,FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE,FALSE);dev->SetRenderState(D3DRS_ALPHATESTENABLE,FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE,TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND,D3DBLEND_SRCALPHA);dev->SetRenderState(D3DRS_DESTBLEND,D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE,15);dev->SetRenderState(D3DRS_SRGBWRITEENABLE,FALSE);
+    dev->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_SELECTARG1);dev->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1);dev->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_DIFFUSE);
+    dev->SetTextureStageState(1,D3DTSS_COLOROP,D3DTOP_DISABLE);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST,UINT(v.size()/3),v.data(),sizeof(V));
+    state->Apply();
+}
+void __cdecl command(const char*){
+    on=!on;meter={};
+    winter::message(on?"FPS counter on: big = FPS, small = average / worst frame ms (0.5 s). Green = snow on":"FPS counter off");
+}
+}
 namespace winter {
 void registerCommands(){
     BYTE* base=(BYTE*)GetModuleHandleW(L"samp.dll");
@@ -146,6 +243,7 @@ void registerCommands(){
     if(!get(input,"rsnow"))add(input,"rsnow",command);
     if(!get(input,"piss"))add(input,"piss",pissCommand);
     if(!get(input,"rlight"))add(input,"rlight",glow::command);
+    if(!get(input,"rfps"))add(input,"rfps",hud::command);
 }
 struct Hit {Vec p;float pad;Vec normal;float pad2;DWORD first;BYTE surface,part,light,pad3;float depth;};
 static_assert(sizeof(Hit)==44);
@@ -580,7 +678,7 @@ constexpr uintptr_t lostSites[]={0x7F795B,0x7F7A77,0x7F817D,0x7F831D,0x7F8688,0x
     0x7F8B4A,0x7F8C60,0x7F9213,0x7F932F,0x7F9706,0x7F9A0C,0x7F9B39};
 template<size_t I> struct Lost {
     inline static Effects previous=nullptr;
-    static void __cdecl callback(){activeDevice=nullptr;lostDevice();glow::lost();previous();}
+    static void __cdecl callback(){activeDevice=nullptr;lostDevice();glow::lost();hud::lost();previous();}
     static bool attach(){
         BYTE* site=(BYTE*)lostSites[I];
         if(*site!=0xE8)return false;
@@ -606,6 +704,7 @@ IDirect3DDevice9* nativeFrame(){
 }
 }
 void nativeLight(){glow::frame();}
+void nativeHud(){hud::draw();}
 void attachSnow(){
     BYTE* base=(BYTE*)GetModuleHandleW(nullptr);
     if(uintptr_t(base)!=0x400000)return;

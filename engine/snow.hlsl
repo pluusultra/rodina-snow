@@ -31,6 +31,7 @@ float4 stepZ : register(c40);
 float4 mountainLimits : register(c43);
 float4 particles : register(c42);
 float4 stepCount : register(c41);
+float4 trackBounds : register(c44); // valid texel centres after DISCARD
 struct OUT {float4 p:POSITION;float3 w:TEXCOORD0;float4 m:TEXCOORD1;float d:TEXCOORD2;};
 OUT vertex(float4 p:POSITION,float4 attr:COLOR0){
  OUT o;
@@ -123,7 +124,8 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
    wear=lerp(wear,1,smoothstep(160,175,length(delta)));
    // Footprints and tyre tracks: sharp near the player, a soft trail further away.
    inside=1-smoothstep(range.w*.74,range.w,max(abs(delta.x),abs(delta.y)));
-   if(inside>0){
+   float2 texel=delta*16+.5/window.w;
+   [branch] if(inside>0 && all(texel>=trackBounds.xy) && all(texel<=trackBounds.zw)){
      float4 sole=tex2Dlod(steps,float4((delta*16+.5)*window.w+.5,0,0));
      mark=max(sole.a,sole.r*.75)*inside;
    }
@@ -159,7 +161,7 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
      mark=max(mark,smoothstep(0,1,(1.45-min(toe,heel))*1.35)*step(abs(w.z-stepZ[j]),1.6));
    }
  }
- if(dist<24){
+ [branch] if(dist<24 && stepCount.y>0){
    [unroll]for(int n=0;n<4;n++){
      float2 a=tyreNow[n].xy,d=tyreNow[n].zw-a;
      float2 q=w.xy-a;
@@ -189,9 +191,10 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  snow=lerp(snow,snow*float3(1.12,.81,.14),ink);
  snow*=1-trail*.10*sameFloor*(1-inside*.85);
  // Yellow spots: a ragged blob around each, strongest in the middle.
- if(dist<70){
+ [branch] if(dist<70 && stain[0].w>0){
    float pee=0;
-   for(int i=0;i<16;i++){
+   [loop] for(int i=0;i<16;i++){
+     if(stain[i].w<=0)break;
      float4 st=stain[i];
      float2 d=w.xy-st.xy;
      float r=.10+.32*sqrt(st.w)+(fine-.5)*.08+(speck-.5)*.06;

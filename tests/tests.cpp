@@ -179,8 +179,10 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  assert(snow_step(.4f,.4f,0,0,1));build();
  assert(heightAt(.4f,.4f)>.05f&&heightAt(.4f,.4f)<(verts[R*N+R+1].z+verts[(R+1)*N+R].z)*.5f-.02f);
  assert(!snow_step(0,0,2,1,0)&&!snow_step(-4,0,0,1,0));
- build();assert(soles[S*S/2+S/2]);snow_fade(60);assert(prints[0].strength==1);
- snow_mode(1,1);snow_fade(46);build();assert(!soles[S*S/2+S/2]);assert(abs(heightAt(0,0)-original)<.001f);
+ build();assert(soles[S*S/2+S/2]);
+ assert(!trackRect.empty()&&trackRect.x1-trackRect.x0<64&&trackRect.y1-trackRect.y0<64);
+ snow_fade(60);assert(prints[0].strength==1);
+ snow_mode(1,1);snow_fade(46);build();assert(trackRect.empty()&&!soles[S*S/2+S/2]);assert(abs(heightAt(0,0)-original)<.001f);
  snow_mode(1,-1);for(int i=0;i<760;i++)snow_tick(0,0,1,.1f,1);
  build();assert(amount==0&&mesh.empty());
  snow_tick(100,100,3,.1f,1);assert(snow_query(p,0)&&fabs(p[0]-100)<1);
@@ -210,6 +212,9 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    assert(liveWheel[0][0]==-1&&liveWheel[0][2]==8);
    build();
    for(int i=-160;i<=160;i++)assert((soles[(S/2+60)*S+S/2+i]&255)>225);
+   assert(trackRect.x0<S/2-160&&trackRect.x1>S/2+161);
+   for(int j=0;j<S*S;j++)if(soles[j])
+     assert(j%S>=trackRect.x0&&j%S<trackRect.x1&&j/S>=trackRect.y0&&j/S<trackRect.y1);
    unsigned end=nextSeg;
    snow_track(8,3,0,40,3,0,.15f);assert(nextSeg==end);
    snow_wheel(-1);
@@ -236,6 +241,33 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
   assert(footBank(.7f)==0&&footCut(.7f)<.4f);
   assert(footBank(1.f)>.2f&&footCut(1.f)>.9f);
   assert(side<=sideBefore+.001f);
+  {
+   // A chain of short wades rasterises like the pieces drawn on their own,
+   // with every texel drawn once: no holes at bends, same depth on straights.
+   vector<Wade> keep(wades,wades+WADES+1);
+   vector<uint16_t> built(ploughs,ploughs+S*S);
+   vector<uint16_t> linked(S*S),loose(S*S);
+   auto chain=[&](float jitter,vector<uint16_t>& out){
+     for(int n=0;n<=WADES;n++)wades[n]={};
+     float x=3.2f,y=-1.2f,a=0,s=0;
+     for(int k=0;k<60;k++){
+       float nx=x+.045f*cosf(a),ny=y+.045f*sinf(a);
+       wades[k]={x+jitter,y,nx,ny,0,s,1,0};
+       s+=.045f;x=nx;y=ny;if(k>=20)a+=.075f;
+     }
+     furrows();memcpy(out.data(),ploughs,S*S*2);
+   };
+   chain(0,linked);chain(1e-4f,loose);
+   int texels=0,holes=0,deeper=0;
+   for(int i=0;i<S*S;i++){
+     int l=linked[i]&255,o=loose[i]&255;
+     texels+=o>0;holes+=o>40&&l==0;deeper+=l>o+2;
+   }
+   printf("Wade chain: %d furrow texels, %d holes, %d deeper\n",texels,holes,deeper);
+   assert(texels>1000&&holes==0&&deeper==0);
+   memcpy(wades,keep.data(),keep.size()*sizeof(Wade));
+   memcpy(ploughs,built.data(),S*S*2);
+  }
   // Feed a uniform waist-high surface through the real subdivision code.
   int a=(R+1)*N+R+5;
   for(int k:{a,a+1,a-1,a+N}){relief[k]=1.2f;verts[k].z=1.252f;}
@@ -648,14 +680,20 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  DWORD dark=roadPixel(0xff000000),bright=roadPixel(0xffffffff);
  printf("200m road over black %06lx white %06lx\n",dark,bright);
  assert((dark&255)>90&&(bright&255)-(dark&255)<6&&(bright&255)<195);
- // A nearer, off-camera chunk consumes the background upload slot.
+ // A nearer, off-camera chunk must not displace the visible road.
  // The visible road must still cover the green background on this first frame.
  Tile offscreen=road;offscreen.id=43;offscreen.parent=0;offscreen.x=180;offscreen.z=200;
  tiles.push_back(offscreen);regroup();
+ DWORD firstRoad=roadPixel(0xff00ff00);
+ assert(chunks.front().vb);
+ // Force fillChunk to decline allocation and exercise the direct draw path.
+ releaseChunks();
+ UINT roadVerts=chunks.front().verts;chunks.front().verts=0;
  DWORD direct=roadPixel(0xff00ff00);
- assert(!chunks.front().vb&&chunks.back().vb);
+ assert(!chunks.front().vb);
+ chunks.front().verts=roadVerts;
  DWORD cached=roadPixel(0xff00ff00);
- assert(direct==cached&&direct!=0x00ff00);
+ assert(chunks.front().vb&&firstRoad==direct&&direct==cached&&direct!=0x00ff00);
  puts("PASS first visible frame matches cached terrain over green");
  tiles.resize(1);regroup();assert(roadPixel(0xff000000)==dark);
  auto terrainBuffer=chunks.front().vb;assert(terrainBuffer);

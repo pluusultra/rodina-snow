@@ -1253,7 +1253,17 @@ static bool playerStep(float x,float y,float z,float dx,float dy){
  contact();return true;
 }
 static bool refine[N*N],bodyRefine[N*N];
-static bool solesUsed=true,solesChanged=true;
+// Only these texels are written by footprints and tyre marks. Keep a zero
+// border for bilinear filtering after a DISCARD lock invalidates the rest.
+struct TrackRect {
+ int x0=S,y0=S,x1=0,y1=0;
+ bool empty()const{return x0>=x1||y0>=y1;}
+ void include(float l,float t,float r,float b){
+   x0=min(x0,max(0,int(l)-2));y0=min(y0,max(0,int(t)-2));
+   x1=max(x1,min(S,int(r)+4));y1=max(y1,min(S,int(b)+4));
+ }
+};
+static TrackRect trackRect,uploadedRect;
 // Lowest vehicle underside over each footprint texel, 1 cm steps relative to the build's pz-30.
 static uint16_t ceilings[S*S];
 static bool ceilUsed=true;
@@ -1382,7 +1392,7 @@ static void tireMarks(){
    // Checked against the surface of this build: tracks do not wait for the rays.
    const Cell* c=surf(int(round(p.x1/step)),int(round(p.y1/step)));
    if(!c||abs(c->z-p.z1)>.65f||c->cover<=0)continue;
-   markRefine(lu,lv,hu,hv);solesUsed=true;
+   markRefine(lu,lv,hu,hv);trackRect.include(lu,lv,hu,hv);
    float du=u1-u0,dv=v1-v0,len2=max(1e-4f,du*du+dv*dv);
    for(int y=max(0,int(lv));y<=min(S-1,int(hv)+1);y++)for(int x=max(0,int(lu));x<=min(S-1,int(hu)+1);x++){
      float t=clamp(((x-u0)*du+(y-v0)*dv)/len2,0.f,1.f);
@@ -1404,39 +1414,106 @@ static float lumpy(int x,int y,float cell){
 }
 static thread_local float buildSeconds=0;
 
+// A walking ped leaves a chain of short wades (the player one every few cm).
+// Each texel is drawn by the segment whose slab holds it; joints draw only
+// the outer wedge. Overlapping caps made every texel cost up to 30 evaluations.
+static int wadeNext[WADES+1];
+static bool wadeLive[WADES+1],wadePrev[WADES+1];
+static uint64_t wadeKey(float x,float y){uint32_t a,b;memcpy(&a,&x,4);memcpy(&b,&y,4);return (uint64_t(a)<<32)|b;}
 static void furrows(){
 
  if(ploughUsed)memset(ploughs,0,sizeof(ploughs));
  ploughUsed=false;
  constexpr float REACH=.79f; // furrow radius + bank width, m
+ static constexpr int HASH=8192;
+ static int starts[HASH];
+ fill_n(starts,HASH,-1);
+ auto slot=[](uint64_t k){return int(((k*0x9E3779B97F4A7C15ull)>>51)&(HASH-1));};
  for(int n=0;n<=WADES;n++){
    auto& p=wadeView[n];
+   wadeLive[n]=false;wadePrev[n]=false;wadeNext[n]=-1;
    if(p.strength<=0)continue;
    float u0=texU(p.x0),v0=texV(p.y0),u1=texU(p.x1),v1=texV(p.y1);
    float rad=REACH*20;
    float lu=min(u0,u1)-rad,hu=max(u0,u1)+rad,lv=min(v0,v1)-rad,hv=max(v0,v1)+rad;
    if(hu<0||hv<0||lu>=S||lv>=S)continue;
-   float fade=windowFade((u0+u1)*.5f,(v0+v1)*.5f);
-   if(fade<=0)continue;
+   if(windowFade((u0+u1)*.5f,(v0+v1)*.5f)<=0)continue;
    const Cell* c=surf(int(round(p.x1/step)),int(round(p.y1/step)));
    if(!c||abs(c->z-p.z)>.65f||c->cover<=0){
      c=surf(int(round(p.x0/step)),int(round(p.y0/step)));
      if(!c||abs(c->z-p.z)>.65f||c->cover<=0)continue;
    }
-   markRefine(lu,lv,hu,hv);ploughUsed=true;
+   wadeLive[n]=true;
+   uint64_t k=wadeKey(p.x0,p.y0);
+   for(int h=slot(k),probe=0;probe<HASH;h=(h+1)&(HASH-1),probe++){
+     if(starts[h]<0){starts[h]=n;break;}
+     const auto& o=wadeView[starts[h]];
+     if(o.x0==p.x0&&o.y0==p.y0)break; // two starts at one point: keep the first
+   }
+ }
+ // Link each live wade to the live one that starts at its end (same path).
+ for(int n=0;n<=WADES;n++){
+   if(!wadeLive[n])continue;
+   auto& p=wadeView[n];
+   if(p.x0==p.x1&&p.y0==p.y1)continue;
+   uint64_t k=wadeKey(p.x1,p.y1);
+   for(int h=slot(k),probe=0;probe<HASH&&starts[h]>=0;h=(h+1)&(HASH-1),probe++){
+     int m=starts[h];const auto& o=wadeView[m];
+     if(o.x0!=p.x1||o.y0!=p.y1)continue;
+     if(m!=n&&abs(o.z-p.z)<.3f&&abs(o.strength-p.strength)<.02f&&(o.x0!=o.x1||o.y0!=o.y1)){wadeNext[n]=m;wadePrev[m]=true;}
+     break;
+   }
+ }
+ for(int n=0;n<=WADES;n++){
+   if(!wadeLive[n])continue;
+   auto& p=wadeView[n];
+   ploughUsed=true;
+   float u0=texU(p.x0),v0=texV(p.y0),u1=texU(p.x1),v1=texV(p.y1);
+   float rad=REACH*20;
    float du=u1-u0,dv=v1-v0,len2=max(1e-4f,du*du+dv*dv),len=sqrtf(len2)*.05f;
+   float il=1/sqrtf(len2),nx=-dv*il,ny=du*il;
+   bool pred=wadePrev[n];int next=wadeNext[n];
+   float su=0,sv=0,sdu=0,sdv=0,slen2=1;
+   float lu=1e9f,hu=-1e9f,lv=1e9f,hv=-1e9f;
+   auto add=[&](float u,float v){lu=min(lu,u);hu=max(hu,u);lv=min(lv,v);hv=max(hv,v);};
+   // The slab itself.
+   add(u0+nx*rad,v0+ny*rad);add(u0-nx*rad,v0-ny*rad);add(u1+nx*rad,v1+ny*rad);add(u1-nx*rad,v1-ny*rad);
+   if(!pred){add(u0-rad,v0-rad);add(u0+rad,v0+rad);}
+   if(next>=0){
+     auto& o=wadeView[next];
+     su=texU(o.x0);sv=texV(o.y0);sdu=texU(o.x1)-su;sdv=texV(o.y1)-sv;slen2=max(1e-4f,sdu*sdu+sdv*sdv);
+     float ol=1/sqrtf(slen2),mx=-sdv*ol,my=sdu*ol;
+     if((du*sdu+dv*sdv)*il*ol<.5f){add(u1-rad,v1-rad);add(u1+rad,v1+rad);}
+     else{
+       float bx=nx+mx,by=ny+my,bl=max(1e-4f,hypotf(bx,by));bx*=rad/bl;by*=rad/bl;
+       add(u1+mx*rad,v1+my*rad);add(u1-mx*rad,v1-my*rad);add(u1+bx,v1+by);add(u1-bx,v1-by);
+     }
+   }else{add(u1-rad,v1-rad);add(u1+rad,v1+rad);}
+   if(hu<0||hv<0||lu>=S||lv>=S)continue;
+   markRefine(lu,lv,hu,hv);
+   float fade=windowFade((u0+u1)*.5f,(v0+v1)*.5f);
    float k=p.strength*fade;
    for(int y=max(0,int(lv));y<=min(S-1,int(hv)+1);y++)for(int x=max(0,int(lu));x<=min(S-1,int(hu)+1);x++){
-     float t=clamp(((x-u0)*du+(y-v0)*dv)/len2,0.f,1.f);
-     float dist=hypotf(x-u0-du*t,y-v0-dv*t)*.05f;
-     if(dist>REACH)continue;
-     float s=p.s0+t*len;
-     // Uneven wall: a bulge per stride plus soft lumps, no sharp edges.
-     float r=.295f+.012f*sinf(s*8.1f)+.022f*(lumpy(x,y,.45f)-.5f);
-     float inside=smooth((r-dist)/.36f+.5f);
+     float raw=((x-u0)*du+(y-v0)*dv)/len2;
+     if(raw<0&&pred)continue;
+     if(raw>1&&next>=0&&((x-su)*sdu+(y-sv)*sdv)>=0)continue;
+     float t=clamp(raw,0.f,1.f);
+     float ex=x-u0-du*t,ey=y-v0-dv*t,d2=ex*ex+ey*ey;
+     // r stays within .272-.318 m: beyond .71 m both depth and bank are zero.
+     if(d2>14.2f*14.2f)continue;
+     float dist=sqrtf(d2)*.05f;
      float groove=smooth(1-abs(dist-.1f)/.1f);
-     float depth=inside*(.94f+.06f*groove);
-     float pile=smooth((dist-r+.055f)/.19f)*smooth((r+.39f-dist)/.23f)*(.6f+.4f*lumpy(x,y,.6f));
+     float depth,pile=0;
+     if(dist<.09f)depth=.94f+.06f*groove; // inside every wall, no bank: r is not needed
+     else{
+       float s=p.s0+t*len;
+       // Uneven wall: a bulge per stride plus soft lumps, no sharp edges.
+       float r=.295f+.012f*sinf(s*8.1f)+.022f*(lumpy(x,y,.45f)-.5f);
+       float inside=smooth((r-dist)/.36f+.5f);
+       depth=inside*(.94f+.06f*groove);
+       float bankEdge=smooth((dist-r+.055f)/.19f)*smooth((r+.39f-dist)/.23f);
+       if(bankEdge>0)pile=bankEdge*(.6f+.4f*lumpy(x,y,.6f));
+     }
      uint16_t& o=ploughs[y*S+x];
      unsigned dp=unsigned(255*k*depth),bk=unsigned(255*k*pile);
      o=uint16_t(max(o&255u,dp)|(max(unsigned(o>>8),bk)<<8));
@@ -1445,9 +1522,9 @@ static void furrows(){
 }
 static void footprints(){
  memset(refine,0,sizeof(refine));
- bool had=solesUsed;
- if(solesUsed)memset(soles,0,sizeof(soles));
- solesUsed=false;tireMarks();furrows();
+ for(int y=trackRect.y0;y<trackRect.y1;y++)
+   memset(soles+y*S+trackRect.x0,0,(trackRect.x1-trackRect.x0)*sizeof(*soles));
+ trackRect={};tireMarks();furrows();
  for(int n=0;n<PRINTS;n++){
    auto& p=printView[n];
    if(p.strength<=0)continue;
@@ -1457,7 +1534,7 @@ static void footprints(){
    if(u<0||u>=S||v<0||v>=S)continue;
    float fade=windowFade(u,v);
    if(fade<=0)continue;
-   markRefine(u-7,v-7,u+7,v+7);solesUsed=true;
+   markRefine(u-7,v-7,u+7,v+7);trackRect.include(u-7,v-7,u+7,v+7);
    for(int y=max(0,int(v)-5);y<=min(S-1,int(v)+5);y++)
    for(int x=max(0,int(u)-5);x<=min(S-1,int(u)+5);x++){
      float a=x-u,b=y-v,l=a*p.dx+b*p.dy,w=a*p.dy-b*p.dx;
@@ -1466,7 +1543,6 @@ static void footprints(){
      uint16_t &s=soles[y*S+x];if((s>>8)<k)s=uint16_t((s&255)|(k<<8));
    }
  }
- solesChanged=had||solesUsed;
 }
 // Rasterise nearby static terrain once per 6.4 m of travel. Extra cells
 // cover movement between cache rebuilds. Ray samples handle local objects.
@@ -2541,7 +2617,6 @@ static UINT driftCapacity=0;
 static IDirect3DStateBlock9* saved=nullptr;
 static IDirect3DDevice9* current=nullptr;
 static unsigned uploadedBuild=0,roadUploaded=0;
-static bool feetEmpty=false;
 // Reset only invalidates default-pool resources. Keep managed terrain and foliage.
 static void lostDevice(){
  finishJob();
@@ -2662,7 +2737,7 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
  if(!ps&&SUCCEEDED(hr))hr=dev->CreatePixelShader((const DWORD*)snowPS,&ps);
  if(!mistPS&&SUCCEEDED(hr))hr=dev->CreatePixelShader((const DWORD*)snowMist,&mistPS);
  if(!tex&&SUCCEEDED(hr)){hr=dev->CreateTexture(512,512,1,D3DUSAGE_DYNAMIC,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&tex,nullptr);uploadedBuild=0;}
- if(!feet&&SUCCEEDED(hr)){hr=dev->CreateTexture(S,S,1,D3DUSAGE_DYNAMIC,D3DFMT_A8L8,D3DPOOL_DEFAULT,&feet,nullptr);uploadedBuild=0;feetEmpty=false;solesChanged=true;}
+ if(!feet&&SUCCEEDED(hr)){hr=dev->CreateTexture(S,S,1,D3DUSAGE_DYNAMIC,D3DFMT_A8L8,D3DPOOL_DEFAULT,&feet,nullptr);uploadedBuild=0;uploadedRect={};}
  if(!lattice&&SUCCEEDED(hr)){
    hr=dev->CreateTexture(256,256,1,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,&lattice,nullptr);
    D3DLOCKED_RECT lock{};
@@ -2689,15 +2764,15 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
    if(SUCCEEDED(hr)){
      for(int j=0;j<N;j++)memcpy((char*)lock.pBits+j*lock.Pitch,mask+j*N,N*4);
      tex->UnlockRect(0);
-     // An empty footprint window stays empty: skip the 2 MB upload.
-     if(solesChanged||!feetEmpty)hr=feet->LockRect(0,&lock,nullptr,D3DLOCK_DISCARD);
-     else hr=S_FALSE;
+     if(!trackRect.empty()&&SUCCEEDED(hr=feet->LockRect(0,&lock,nullptr,D3DLOCK_DISCARD))){
+       for(int j=trackRect.y0;j<trackRect.y1;j++)
+         memcpy((char*)lock.pBits+j*lock.Pitch+trackRect.x0*2,
+                soles+j*S+trackRect.x0,(trackRect.x1-trackRect.x0)*2);
+       hr=feet->UnlockRect(0);
+     }
+     // Render thread owns this copy while the worker builds the next window.
+     if(SUCCEEDED(hr))uploadedRect=trackRect;
    }
-   if(hr==S_OK){
-     for(int j=0;j<S;j++)memcpy((char*)lock.pBits+j*lock.Pitch,soles+j*S,S*2);
-     hr=feet->UnlockRect(0);
-   }
-   feetEmpty=!solesUsed;
    UINT need=UINT(drawnSize);
    if(SUCCEEDED(hr)&&need>driftCapacity){
      if(driftVB)driftVB->Release();
@@ -2742,6 +2817,8 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
  float mountainRange=clamp(farPlane,1.f,MOUNTAIN_RANGE);
  float mountainLimits[4]={mountainRange*.97f,mountainRange};
  dev->SetPixelShaderConstantF(43,mountainLimits,1);
+ float trackBounds[4]={float(uploadedRect.x0),float(uploadedRect.y0),float(uploadedRect.x1-1),float(uploadedRect.y1-1)};
+ dev->SetPixelShaderConstantF(44,trackBounds,1);
  float cfg[4]={amount,light,min(140.f,range*.8f),range};
  if(gameFog){cfg[2]=fogStart;cfg[3]=fogEnd;}
  float sky[4]={.69f*light,.78f*light,.85f*light,1};
@@ -2774,6 +2851,7 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
    pending[4][nSteps++]=p.z;
  }
  pending[5][0]=float(nSteps);
+ for(auto& t:active)if(t[0]!=t[2]||t[1]!=t[3])pending[5][1]=1;
  dev->SetPixelShaderConstantF(36,pending[0],6);
  float surfacePass[4]={};dev->SetPixelShaderConstantF(42,surfacePass,1);
  {
@@ -2803,8 +2881,8 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
    }
  };
  if(amount>0){
-   // Buffers live while the chunk is in range, seen or not: turning the camera costs nothing.
-   // Preload ahead of the camera. Visible surfaces can draw directly until uploaded.
+   // Prefer chunks actually drawn. Bound new managed buffers per frame;
+   // keep drawing uncached geometry immediately during a teleport or reset.
    double c0=clockMs();
    Chunk* next=nullptr;float nextD=1e30f;
    for(auto& ch:chunks){
@@ -2813,7 +2891,13 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
      if(d2>(reach+300)*(reach+300)){if(ch.vb){ch.vb->Release();ch.vb=nullptr;}continue;}
      if(!ch.vb&&d2<(reach+240)*(reach+240)&&d2<nextD){next=&ch;nextD=d2;}
    }
-   if(next)fillChunk(dev,*next);
+   double fillMs=0;UINT filled=0,attempts=0;
+   auto cacheChunk=[&](Chunk& ch){
+     if(ch.vb||attempts>=16||fillMs>=.8||filled>=128*1024)return;
+     double start=clockMs();++attempts;
+     if(fillChunk(dev,ch))filled+=ch.verts;
+     fillMs+=clockMs()-start;
+   };
    for(auto& ch:chunks){
      float d2=boxDist2(ch.x,ch.y,ch.z,ch.hx,ch.hy,ch.hz,eye[0],eye[1],eye[2]);
      float reach=ch.mountain?mountainRange:range;
@@ -2828,8 +2912,7 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
      int run=-1;
      auto flush=[&](int end){
        if(run<0)return;
-       // Only the chunk under the player may be filled out of turn (after a teleport).
-       if(!tried){tried=true;if(!ch.vb&&d2<120.f*120.f)fillChunk(dev,ch);}
+       if(!tried){tried=true;cacheChunk(ch);}
        if(ch.vb){
          UINT first=tiles[run].first,last=tiles[end-1].first+UINT(tiles[end-1].v.size());
          submitVB(ch.vb,first,last-first);
@@ -2848,6 +2931,7 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
      flush(ch.first+ch.count);
      if(ch.vb)buffers++;
    }
+   if(next)cacheChunk(*next);
    chunkPeak=max(chunkPeak*.985f,float(clockMs()-c0));
    // Server objects: one dynamic buffer, refilled when the object set changes.
    if(dynUploaded!=dynVersion&&SUCCEEDED(hr)){
@@ -2944,6 +3028,7 @@ IDirect3DDevice9* nativeFrame();
 }
 #ifdef RODINA_ASI
 void nativeLight();
+void nativeHud();
 #endif
 namespace {
 void __cdecl sceneEffects(){
@@ -2958,6 +3043,9 @@ void __cdecl sceneEffects(){
  nativeLight();
 #endif
  originalEffects();
+#ifdef RODINA_ASI
+ nativeHud();
+#endif
 }
 }
 static int installScene(){
