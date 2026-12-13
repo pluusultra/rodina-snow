@@ -129,6 +129,9 @@ void __cdecl command(const char* arg){
     message("%s",s.c_str());
 }
 void __cdecl pissCommand(const char*){command("piss");}
+}
+#include "light.inl"
+namespace winter {
 void registerCommands(){
     BYTE* base=(BYTE*)GetModuleHandleW(L"samp.dll");
     if(!base){samp=nullptr;return;}
@@ -142,6 +145,7 @@ void registerCommands(){
     auto add=reinterpret_cast<void(__thiscall*)(void*,const char*,Cmd)>(base+0x69000);
     if(!get(input,"rsnow"))add(input,"rsnow",command);
     if(!get(input,"piss"))add(input,"piss",pissCommand);
+    if(!get(input,"rlight"))add(input,"rlight",glow::command);
 }
 struct Hit {Vec p;float pad;Vec normal;float pad2;DWORD first;BYTE surface,part,light,pad3;float depth;};
 static_assert(sizeof(Hit)==44);
@@ -252,12 +256,27 @@ template<class Fn> void each(uintptr_t address,int stride,Fn fn){
     for(int i=0;i<pool->size;i++)if(!(pool->flags[i]&128))fn(pool->data+i*stride);
 }
 vector<Matrix> blades;
+// Plough blade objects (model 19601) near the player, read under SEH.
+int bladesAt(Matrix* out,int room){
+    int n=0,stride=objectStride();if(!stride)return 0;
+    __try{
+        BYTE* pool=*(BYTE**)0xB7449C;if(!pool)return 0;
+        BYTE* data=*(BYTE**)pool;BYTE* flags=*(BYTE**)(pool+4);int size=*(int*)(pool+8);
+        if(!data||!flags||size<=0||size>100000)return 0;
+        for(int i=0;i<size&&n<room;i++){
+            if(flags[i]&128)continue;
+            BYTE* e=data+size_t(i)*stride;
+            Matrix* m=*(Matrix**)(e+0x14);
+            if(*(unsigned short*)(e+0x22)!=19601||!m)continue;
+            Matrix copy=*m;
+            if((copy.p-playerPos).length()<85)out[n++]=copy;
+        }
+    }__except(EXCEPTION_EXECUTE_HANDLER){}
+    return n;
+}
 void findBlades(){
-    blades.clear();
-    each(0xB7449C,0x17C,[](BYTE* e){
-        if(field<unsigned short>(e,0x22)==19601&&matrix(e)&&(matrix(e)->p-playerPos).length()<85)
-            blades.push_back(*matrix(e));
-    });
+    Matrix found[16];int n=bladesAt(found,16);
+    blades.assign(found,found+n);
 }
 bool plough(Trail& t,const Matrix& car,float floor){
     const Matrix* blade=nullptr;float best=4;
@@ -316,9 +335,8 @@ void drive(BYTE* e,const Matrix& m,BYTE* driver,float dt,const float* box=nullpt
     float speed=min(36.f,velocity.length()*50);
     if(own&&!rail&&t.valid&&d<9&&dt>0&&speed>.01f){
         Vec dir=velocity*(1/velocity.length());dir.z=0;
-        // Sweep the live underbody through the latency interval. These slots
-        // never enter the history of compressed snow or the spatial bins.
-        float lead=cutting?0.f:min(2.4f,speed*clamp(.045f+snow_delay()*.001f,.065f,.145f));
+        // Keep the live cut within one fine mesh cell of the bumper.
+        float lead=cutting?0.f:min(.06f,speed*dt*.5f);
         if(lead>.025f&&abs(velocity.z)<.15f&&m.u.z>.55f){
             int shape=makeShape(id,box,0);
             if(shape>=0){
@@ -419,12 +437,12 @@ void animate(float old,float now){
 }
 void updateJet(const Matrix& m,float dt,bool car){
     if(!jet.on)return;
-    if(!jet.time)jet.start=m;
+    if(jet.time<.9f)jet.start=m;
     jet.time+=dt;
-    if(car||jet.time>25||(jet.start.p-m.p).length()>1){jet={};snow_jet(nullptr);return;}
+    if(car||jet.time>25||(jet.start.p-m.p).length()>.18f||abs(jet.start.p.z-m.p.z)>.2f){jet={};snow_jet(nullptr);return;}
     animate(jet.time-dt,jet.time);
     if(jet.time<.9f)return;
-    Vec end=m.at(.09f*sinf(jet.time*2.3f),.78f+.08f*sinf(jet.time*1.7f),0);
+    Vec end=jet.start.at(0,.78f,0);
     if(jet.word){
         static const auto pen=makePen();
         int next=int((jet.time-.9f)*pen.size()/14);
@@ -438,7 +456,7 @@ void updateJet(const Matrix& m,float dt,bool car){
     }else if(jet.time>=jet.next){
         snow_stain(end.x,end.y,m.p.z-1,.085f);jet.next=jet.time+.12f;
     }
-    Vec start=m.at(0,.19f,-.02f);
+    Vec start=jet.start.at(0,.065f,-.055f);
     float coords[]={start.x,start.y,start.z,end.x,end.y,m.p.z-.945f+snow_depth_at(end.x,end.y,m.p.z-1)};
     snow_jet(coords);
 }
@@ -483,6 +501,7 @@ IDirect3DDevice9* update(){
     if(car&&matrix(car)){trails.erase(player);snow_wade_lead(0,0,0,0,0,0);drive(car,*matrix(car),player,dt);}
     else {if(resistance.vehicle){clearPreview();resistance={};++changes;}walk(player,p,true,dt);}
     if(!(ticks%2)){nearby(true,car);nearby(false,player);}
+    if(ticks%4==1&&dynOn&&dynState>=0)scanObjects(p.x,p.y,p.z,true);
     if(ticks%15==1){
         refresh(device);
         for(auto it=trails.begin();it!=trails.end();)
@@ -495,7 +514,7 @@ constexpr uintptr_t lostSites[]={0x7F795B,0x7F7A77,0x7F817D,0x7F831D,0x7F8688,0x
     0x7F8B4A,0x7F8C60,0x7F9213,0x7F932F,0x7F9706,0x7F9A0C,0x7F9B39};
 template<size_t I> struct Lost {
     inline static Effects previous=nullptr;
-    static void __cdecl callback(){activeDevice=nullptr;lostDevice();previous();}
+    static void __cdecl callback(){activeDevice=nullptr;lostDevice();glow::lost();previous();}
     static bool attach(){
         BYTE* site=(BYTE*)lostSites[I];
         if(*site!=0xE8)return false;
@@ -520,6 +539,7 @@ IDirect3DDevice9* nativeFrame(){
     return winter::update();
 }
 }
+void nativeLight(){glow::frame();}
 void attachSnow(){
     BYTE* base=(BYTE*)GetModuleHandleW(nullptr);
     if(uintptr_t(base)!=0x400000)return;

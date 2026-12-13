@@ -47,6 +47,13 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    dynModels.push_back(m);
    DynObj o{9999,{1,0,0,0,1,0,0,0,1,100,100,50}};
    auto wheel=o;wheel.model=17415;rebuildDyn({wheel});assert(dynVerts.empty());
+   auto road=o;road.model=serverRoad;road.m[9]+=35;
+   auto roadModel=m;roadModel.model=serverRoad;dynModels.push_back(roadModel);
+   dynSeen={o};updateServerObjects(false);dynSeen={o};updateServerObjects(false);
+   size_t regular=dynVerts.size();assert(regular);
+   dynSeen={road};updateServerObjects(true);assert(dynVerts.size()==2*regular);
+   dynSeen.clear();updateServerObjects(true);assert(dynVerts.size()==regular);
+   puts("PASS first scan 5923 and removal preserve regular mapping");
    rebuildDyn({o});
    int open=0,shut=0,roof=0;
    for(auto& v:dynVerts){
@@ -703,15 +710,17 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
        snow_tick(m.p.x,m.p.y,m.p.z,.016f,1);
        if(i%3==0)build();
        float before=snow_depth_at(m.p.x,m.p.y+2.45f,11.15f);
+       float under=snow_depth_at(m.p.x,m.p.y+1.75f,11.15f);
        winter::drive(car,m,ped,.016f,box);
        peak=max(peak,winter::resistance.depth);
        if(i==1){
-         build();cut=before-snow_depth_at(m.p.x,m.p.y+2.45f,11.15f);
+         build();cut=under-snow_depth_at(m.p.x,m.p.y+1.75f,11.15f);
+         assert(abs(before-snow_depth_at(m.p.x,m.p.y+2.45f,11.15f))<.05f);
        }
        m.p.y+=v.y*50*.016f;
      }
      printf("Auto school physics %d driver %d speed %.3f peak %.3f hood cut %.3f\n",physics,driver,v.y*50,peak,cut);
-     assert(cut>.25f&&peak>.5f&&winter::resistance.lead>0);
+     assert(cut>.25f&&peak>.5f&&winter::resistance.lead<=.06f);
      float speed=v.y*50;v={};
      winter::drive(car,m,ped,.016f,box);
      for(int k=0;k<PREVIEW;k++)assert(bodies[BODIES+k].strength==0);
@@ -720,6 +729,31 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    };
    float off=runCar(false,true),passenger=runCar(true,false),on=runCar(true,true);
    if(abs(off-15.f)>.001f||abs(passenger-15.f)>.001f||on>=9)return 42;
+ }
+ // Street lamp over a diagonal vehicle at the reported map position.
+ {
+   snow_reset();snow_mode(1,0);snow_depth(2);memset(resident,1,sizeof resident);
+   float x=178.8392f,y=202.3922f,a=142.5652f*.017453293f;
+   snow_tick(x,y,11.64f,.016f,1);build();
+   float floorZ=groundZ[R*N+R];
+   float dims[6]={-1,-2.3f,-.5f,1,2.3f,1};
+   float xf[12]={x,y,floorZ+.42f,cosf(a),sinf(a),0,-sinf(a),cosf(a),0,0,0,1};
+   int body=snow_body(0,dims,xf,0);build();
+   int count=0;float gap=0;
+   for(auto v:mesh){
+     if(abs(v.x-x)>5||abs(v.y-y)>5)continue;
+     int u=int(roundf(v.x*20))-cx*16+R*16,w=int(roundf(v.y*20))-cy*16+R*16;
+     int q=w/16*N+u/16;
+     auto fine=[](int k){return refine[k]||bodyRefine[k];};
+     auto check=[&](int prev,int next,float t){
+       if(fine(q)==fine(q-prev)||!good[q]||!good[q+next])return;
+       gap=max(gap,abs(v.z-(verts[q].z*(1-t)+verts[q+next].z*t)));count++;
+     };
+     if(!(u%16)&&w%16)check(1,N,w%16/16.f);
+     if(!(w%16)&&u%16)check(N,1,u%16/16.f);
+   }
+   printf("Lamp seam 178.8392 202.3922: ground %.3f body %d samples %d gap %.6f m\n",floorZ,body,count,gap);
+   assert(body>0&&count>100&&gap<.001f);
  }
  // Arz yards: actual RS06 triangles under the two reported locations.
  {

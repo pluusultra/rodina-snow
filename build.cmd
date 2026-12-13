@@ -13,6 +13,7 @@ node tools\package.cjs prepare || exit /b 1
 fxc /nologo /O3 /T vs_3_0 /E vertex /Zpr /Fh build\snowVS.h /Vn snowVS engine\snow.hlsl || exit /b 1
 fxc /nologo /O3 /T ps_3_0 /E pixel /Fh build\snowPS.h /Vn snowPS engine\snow.hlsl || exit /b 1
 fxc /nologo /O3 /T ps_3_0 /E mist /Fh build\snowMist.h /Vn snowMist engine\snow.hlsl || exit /b 1
+for %%e in (screenVS:vs:ScreenVS litPS:ps:LitPS composePS:ps:ComposePS shaftVS:vs:ShaftVS shaftPS:ps:ShaftPS) do for /f "tokens=1-3 delims=:" %%a in ("%%e") do fxc /nologo /O3 /T %%b_3_0 /E %%a /Fh build\light%%c.h /Vn light%%c engine\light.hlsl >nul || exit /b 1
 set "FLAGS=/nologo /EHsc /O2 /MT /std:c++17 /Ibuild /Iengine /Iplugin /Iresources /Ithird_party\zstd"
 cl /nologo /MT /O2 /c third_party\zstd\zstddeclib.c /Fobuild\zstd.obj || exit /b 1
 cl %FLAGS% /DRODINA_ASI /LD engine\snow.cpp plugin\entry.cpp resources\ResourceStream.cpp build\zstd.obj /Fobuild\ /Febuild\plugin.dll /link /IMPLIB:build\plugin.lib || exit /b 1

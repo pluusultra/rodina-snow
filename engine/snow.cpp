@@ -611,6 +611,29 @@ static bool tilePresent(int k){return !presentView||k<0||size_t(k)>=presentCount
 static int presenceState=0;            // 0 not checked yet, 1 working, -1 disabled (pools unreadable)
 static int presentMissing=0;
 struct Inst {int model;float x,y,z;};
+// CObject is 0x17C bytes in GTA SA 1.0 but larger on this client (0x19C, a mod adds fields).
+// The size is found once from the pool: the slot size at which used slots start with the
+// CObject vtable (0x866F60). 0 while the pool is empty or unreadable.
+static int objectStride(){
+ static int known=0;
+ if(known)return known;
+ __try{
+   BYTE* pool=*(BYTE**)0xB7449C;if(!pool)return 0;
+   BYTE* data=*(BYTE**)pool;BYTE* flags=*(BYTE**)(pool+4);int size=*(int*)(pool+8);
+   if(!data||!flags||size<=0||size>100000)return 0;
+   int best=0,bestHits=0,used=0;
+   for(int stride=0x17C;stride<=0x240;stride+=4){
+     int hits=0;used=0;
+     for(int i=0;i<size&&used<48;i++){
+       if(flags[i]&0x80)continue;used++;
+       if(*(DWORD*)(data+size_t(i)*stride)==0x866F60)hits++;
+     }
+     if(hits>bestHits){bestHits=hits;best=stride;}
+   }
+   if(used>=4&&bestHits*10>=used*9)known=best;
+ }__except(EXCEPTION_EXECUTE_HANDLER){}
+ return known;
+}
 // GTA SA 1.0: CPools building (0xB74498), object (0xB7449C), dummy (0xB744A0). CPool: objects,
 // flags (0x80 = free slot), size. CEntity: CMatrix* at +0x14 (position at +0x30) else the simple
 // transform at +4; model index (int16) at +0x22. Read under SEH, as the collision.
@@ -618,7 +641,8 @@ static int readEntities(vector<Inst>& out,const unsigned char* wanted){
  auto base=(BYTE*)GetModuleHandleW(nullptr);
  if(uintptr_t(base)!=0x400000)return -1;
  struct Pool {uintptr_t at;unsigned size;};
- const Pool pools[3]={{0xB74498,0x38},{0xB7449C,0x17C},{0xB744A0,0x38}};
+ int objects=objectStride();if(!objects)return 0;
+ const Pool pools[3]={{0xB74498,0x38},{0xB7449C,unsigned(objects)},{0xB744A0,0x38}};
  int seen=0;
  __try{
    auto nt=(IMAGE_NT_HEADERS32*)(base+((IMAGE_DOS_HEADER*)base)->e_lfanew);
@@ -669,7 +693,7 @@ static void checkPresence(float x,float y,float z){
  presenceState=1;presentMissing=missing;
  if(changed)++changes;
 }
-namespace {void scanObjects(float x,float y,float z);}
+namespace {void scanObjects(float x,float y,float z,bool quick=false);}
 // The controller fills 1/0 for the returned ids. The drift mesh is rebuilt only if the loaded set changed.
 API unsigned char* snow_models(float x,float y,float z,unsigned* ids,int* count){
  memset(resident,0,sizeof(resident));*count=0;
@@ -778,6 +802,7 @@ int surfaceKind(int s){
  if(s==38||s==39||s==41||(s>=45&&s<=47)||(s>=52&&s<=57)||(s>=59&&s<=66)||s==69)return 0;
  return 120;
 }
+constexpr int serverRoad=5923;
 DynModel* dynModel(int model){
  for(auto& d:dynModels)if(d.model==model)return &d;
  if(dynModels.size()>2000)dynModels.clear();
@@ -786,12 +811,12 @@ DynModel* dynModel(int model){
  if(n>0){
    d.ok=true;d.size=max(box[3]-box[0],box[4]-box[1]);
    d.tri.assign(colBuf,colBuf+n*9);d.surf.assign(colSurf,colSurf+n);
- }else if(n==-3||n==-2){dynModels.pop_back();return nullptr;}   // collision not streamed in yet: ask again later
+ }else if(n==-3||n==-2||model==serverRoad){dynModels.pop_back();return nullptr;}   // collision not streamed in yet: ask again later
  return &d;
 }
-// The object pool (0xB7449C), CObject 0x17C bytes; matrix at +0x14 (right +0, forward +0x10,
+// The object pool (0xB7449C), CObject objectStride() bytes; matrix at +0x14 (right +0, forward +0x10,
 // up +0x20, position +0x30), else the simple transform (+4 position, +0x10 heading).
-int readObjects(vector<DynObj>& out,float x,float y,float range){
+int readObjects(vector<DynObj>& out,float x,float y,float range,bool quick){
  auto base=(BYTE*)GetModuleHandleW(nullptr);
  if(uintptr_t(base)!=0x400000)return -1;
  int seen=0;
@@ -799,10 +824,12 @@ int readObjects(vector<DynObj>& out,float x,float y,float range){
    BYTE* pool=*(BYTE**)0xB7449C;if(!pool)return 0;
    BYTE* objects=*(BYTE**)pool;BYTE* flags=*(BYTE**)(pool+4);int size=*(int*)(pool+8);
    if(!objects||!flags||size<=0||size>100000)return -2;
+   int stride=objectStride();if(!stride)return 0;
    for(int i=0;i<size;i++){
      if(flags[i]&0x80)continue;
-     BYTE* e=objects+size_t(i)*0x17C;
+     BYTE* e=objects+size_t(i)*stride;
      int model=*(int16_t*)(e+0x22);if(model<=0||model>=20000)continue;
+     if(quick&&model!=serverRoad)continue;
      seen++;
      DynObj o{model,{}};
      BYTE* m=*(BYTE**)(e+0x14);
@@ -899,16 +926,24 @@ void rebuildDyn(const vector<DynObj>& list){
  dynVerts.swap(up);
  ++dynVersion;++changes;
 }
-void scanObjects(float x,float y,float z){
+void updateServerObjects(bool quick);
+void scanObjects(float x,float y,float z,bool quick){
  if(!dynOn||dynState<0){if(!dynVerts.empty()){dynVerts.clear();++dynVersion;++changes;}return;}
  dynSeen.clear();
- int n=readObjects(dynSeen,x,y,450.f);
+ int n=readObjects(dynSeen,x,y,450.f,quick);
  if(n<0){dynState=-1;dynVerts.clear();++dynVersion;++changes;return;}
  dynState=1;
+ updateServerObjects(quick);
+}
+void updateServerObjects(bool quick){
+ static vector<DynObj> built;
+ if(quick&&dynSeen.empty()&&(built.empty()||built.back().model!=serverRoad))return;
  // Only resting objects: moving and attached ones (doors, held items) change between two scans.
  // Map objects already baked from the IPL at the same place are skipped.
  vector<DynObj> keep;
+ if(quick)for(auto& o:built)if(o.model!=serverRoad)keep.push_back(o);
  for(auto& o:dynSeen){
+   if(o.model==serverRoad)continue;
    if(wheelRide(o.model))continue;
    bool still=false;
    for(auto& p:dynLast)if(sameObj(o,p)){still=true;break;}
@@ -919,9 +954,11 @@ void scanObjects(float x,float y,float z){
      baked=abs(it->x-o.m[9])<1.5f&&abs(it->y-o.m[10])<1.5f&&abs(it->z-o.m[11])<3.f;
    if(!baked)keep.push_back(o);
  }
- dynLast.swap(dynSeen);
+ // Server road is static mapping. Include it on first sight, always last
+ // so full and incremental scans produce the same order.
+ for(auto& o:dynSeen)if(o.model==serverRoad)keep.push_back(o);
+ if(!quick)dynLast.swap(dynSeen);
  // Rebuild only when the resting set changed.
- static vector<DynObj> built;
  static size_t builtModels=0;
  bool same=keep.size()==built.size();
  for(size_t i=0;same&&i<keep.size();i++)same=sameObj(keep[i],built[i]);
@@ -1186,7 +1223,7 @@ static float footCut(float h){
  float packed=.54f*h;
  return smooth(h/.1f)*(packed+waist(h)*(.94f*h-packed));
 }
-static float footBank(float h){return waist(h)*min(.32f,.23f*h);}
+static float footBank(float h){return waist(h)*min(.245f,.215f*h);}
 static uint8_t pigment[S*S],meltDepth[S*S];
 static int16_t shove[S*S]; // signed height change, millimetres
 static bool hasInk=false,hasBlade=false;
@@ -1238,9 +1275,22 @@ static void stampTriangle(int a,int b,int c,int x0,int y0,int sign,int div,bool 
    float base=A.z*t+B.z*u+C.z*v-h+.004f;
    auto cutAt=[&](int cx_,int cy_){float c=ceilingAt(cx_,cy_);return c<z?z-max(c,base):0.f;};
    float cut=cutAt(x,y);
-   if(cut>0){
+   if(ceilUsed && idx>=0){
+     // Feather the exterior only. Preserve clearance under the vehicle.
+     float left=cutAt(x-2,y),right=cutAt(x+2,y),up=cutAt(x,y+2),down=cutAt(x,y-2);
+     float corner=cutAt(x-2,y-2)+cutAt(x+2,y-2)+cutAt(x-2,y+2)+cutAt(x+2,y+2);
+     float nearCut=(4*cut+2*(left+right+up+down)+corner)/16;
+     // Let deep cuts taper over 30 cm without adding snow under the chassis.
+     if(h>.18f && cut<.98f*h){
+       auto ring=[&](int r){
+         return max({cutAt(x-r,y),cutAt(x+r,y),cutAt(x,y-r),cutAt(x,y+r)});
+       };
+       float slope=max({.84f*ring(2),.49f*ring(4),.14f*ring(6)});
+       nearCut=max(nearCut,slope*smooth((h-.18f)/.32f));
+     }
+     cut=max(cut,nearCut);
+     gx+=(left-right)*.45f;gy+=(up-down)*.45f;
      z-=cut;
-     gx+=cutAt(x-k,y)-cutAt(x+k,y);gy+=cutAt(x,y+k)-cutAt(x,y-k);
    }
    // Walls of a furrow are steep: soften the gradient so the light does not burn out.
    int shade=clamp(int(channel(8)+315*clamp(gx+gy,-.22f,.22f)-150*depth-120*min(cut,.25f)-40*p*deep),40,238);
@@ -1301,7 +1351,7 @@ static void furrows(){
 
  if(ploughUsed)memset(ploughs,0,sizeof(ploughs));
  ploughUsed=false;
- constexpr float REACH=.64f; // furrow radius + bank width, m
+ constexpr float REACH=.79f; // furrow radius + bank width, m
  for(int n=0;n<=WADES;n++){
    auto& p=wadeView[n];
    if(p.strength<=0)continue;
@@ -1325,11 +1375,11 @@ static void furrows(){
      if(dist>REACH)continue;
      float s=p.s0+t*len;
      // Uneven wall: a bulge per stride plus soft lumps, no sharp edges.
-     float r=.325f+.03f*sinf(s*8.1f)+.04f*(lumpy(x,y,.45f)-.5f);
-     float inside=smooth((r-dist)/.25f+.44f);
+     float r=.295f+.012f*sinf(s*8.1f)+.022f*(lumpy(x,y,.45f)-.5f);
+     float inside=smooth((r-dist)/.36f+.5f);
      float groove=smooth(1-abs(dist-.1f)/.1f);
      float depth=inside*(.94f+.06f*groove);
-     float pile=smooth((dist-r+.06f)/.12f)*smooth((r+.32f-dist)/.2f)*(.6f+.4f*lumpy(x,y,.6f));
+     float pile=smooth((dist-r+.055f)/.19f)*smooth((r+.39f-dist)/.23f)*(.6f+.4f*lumpy(x,y,.6f));
      uint16_t& o=ploughs[y*S+x];
      unsigned dp=unsigned(255*k*depth),bk=unsigned(255*k*pile);
      o=uint16_t(max(o&255u,dp)|(max(unsigned(o>>8),bk)<<8));
@@ -1598,7 +1648,8 @@ static void bodyCuts(){
          // Outside the body: the bank. Larger in front of and behind the body (the bumper
          // pushes a heap), lower along the sides. A later record cuts the bank it drives over.
          float ex=max({s.x0-lx,lx-x1,0.f}),ey=max({s.y0-ly,ly-y1,0.f}),d=sqrtf(ex*ex+ey*ey);
-         float w=plough*smooth(d/.07f)*smooth((BANK-d)/.34f)*(ey>ex?1.f:.6f);
+         float rim=.68f+.32f*ey/max(.001f,d);
+         float w=plough*rim*smooth(d/.12f)*smooth((BANK-d)/.28f);
          if(w<.04f)continue;
          uint16_t& o=ploughs[y*S+x];
          unsigned bk=unsigned(255*w);
@@ -1871,7 +1922,7 @@ static void drifts(){
      auto divOf=[&](int ii,int jj){
        if(ii<0||jj<0||ii>=N-1||jj>=N-1)return 0;
        int q=jj*N+ii;
-       if(!refine[q])return bodyRefine[q]?8:0;
+       if(!refine[q]&&!bodyRefine[q])return 0;
        return (ii-R)*(ii-R)+(jj-R)*(jj-R)<8*8?16:8;
      };
      int div=divOf(i,j);
@@ -1990,11 +2041,32 @@ static Spray spray[512];
 static unsigned sprayHead;
 static float jet[6],jetUntil=-1;
 static D3DMATRIX billboard{};
+// Small world-space cache from the preceding light pass. No extra draws.
+struct FlakeLight {float x,y,z,dx,dy,dz,power;bool lamp;};
+static FlakeLight flakeLights[4];
+static int flakeCount=0;
+static int flakeCode(float x,float y,float z){
+ float best=0;bool warm=false;
+ for(int i=0;i<flakeCount;i++){
+   const auto& l=flakeLights[i];
+   float a=x-l.x,b=y-l.y,c=z-l.z;
+   float f=a*l.dx+b*l.dy+c*l.dz;
+   if(f<=0)continue;
+   float d2=a*a+b*b+c*c;
+   float width=l.lamp?.12f+.70f*f*f:.65f+.12f*f*f;
+   float off=max(0.f,d2-f*f)+(l.lamp?0.f:5*c*c);
+   if(off>=width)continue;
+   float v=l.power*smooth(1-off/width)/(1+d2*(l.lamp?.035f:.012f));
+   if(v>best){best=v;warm=l.lamp;}
+ }
+ return best>.008f?(warm?128:2)+int(125*sat(best)):0;
+}
 static void mote(float x,float y,float z,float r,float tilt,int alpha){
+ int code=flakeCount?flakeCode(x,y,z):0;
  auto point=[&](float a,float b){
    float u=a*r+tilt*b,v=b*r;
    return V{x+u*billboard._11+v*billboard._12,y+u*billboard._21+v*billboard._22,z+u*billboard._31+v*billboard._32,
-     D3DCOLOR_ARGB(clamp(alpha,0,255),0,a>0?255:0,b>0?255:0)};
+     D3DCOLOR_ARGB(clamp(alpha,0,255),code,a>0?255:0,b>0?255:0)};
  };
  V a=point(-1,-1),b=point(1,-1),c=point(1,1),d=point(-1,1);
  flakes.insert(flakes.end(),{a,b,c,a,c,d});
@@ -2005,7 +2077,8 @@ static float wrapNear(float x,float centre,float width){
 static void buildFlakes(){
  flakes.clear();
  float gust=weather*(.92f+.08f*sinf(seconds*.85f));
- if(rate>0)for(int i=0;i<int(790*weather);i++){
+ float snowfall=.18f+.82f*smooth(amount/.25f);
+ if(rate>0)for(int i=0;i<int(790*weather*snowfall);i++){
    float x=wrapNear(noise(i,1)*34+windTravel,px,34);
    float y=wrapNear(noise(i,2)*34+windTravel*.19f+.075f*sinf(seconds*1.3f+i),py,34);
    float z=wrapNear(noise(i,3)*15-seconds*(1.12f+noise(i,5)*1.05f),pz+3.5f,15);
@@ -2021,7 +2094,7 @@ static void buildFlakes(){
    int a=int(round(x/step)),b=int(round(y/step));auto& c=at(a,b);
    if(!known(c,a,b)||!c.hit||c.roof||c.cover<.35f)continue;
    float z=c.z+.09f+snow_depth_at(x,y,c.z)+noise(i,9)*.17f;
-   mote(x,y,z,.014f+.02f*noise(i,8),-.012f*gust,int(39*gust));
+   mote(x,y,z,.014f+.02f*noise(i,8),-.012f*gust,int(39*gust*smooth((amount-.22f)/.18f)));
  }
  for(auto& s:spray){
    float t=seconds-s.t;
@@ -2593,6 +2666,7 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
  }
  pending[5][0]=float(nSteps);
  dev->SetPixelShaderConstantF(36,pending[0],6);
+ float surfacePass[4]={};dev->SetPixelShaderConstantF(42,surfacePass,1);
  {
    // The 16 nearest yellow spots.
    float sc[16][4]={};int used=0;
@@ -2683,7 +2757,11 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
    else if(!asyncBuild)submitUP(mesh.data(),drawnSize);
  }
  rs(D3DRS_ZWRITEENABLE,0);rs(D3DRS_ALPHATESTENABLE,0);
- if(!flakes.empty()&&SUCCEEDED(hr))submitUP(flakes.data(),flakes.size());
+ if(!flakes.empty()&&SUCCEEDED(hr)){
+   float pass[4]={1,0,0,0};
+   dev->SetPixelShaderConstantF(42,pass,1);
+   submitUP(flakes.data(),flakes.size());
+ }
  // Atmospheric extinction in the world depth buffer, before the HUD.
  if(inScene&&amount>0&&SUCCEEDED(hr)){
    D3DVIEWPORT9 vp{};
@@ -2741,6 +2819,11 @@ int lastResult=0;
 #ifdef RODINA_ASI
 IDirect3DDevice9* nativeFrame();
 #endif
+}
+#ifdef RODINA_ASI
+void nativeLight();
+#endif
+namespace {
 void __cdecl sceneEffects(){
 #ifdef RODINA_ASI
  activeDevice=nativeFrame();
@@ -2749,6 +2832,9 @@ void __cdecl sceneEffects(){
    double t0=clockMs();lastResult=renderSnow(activeDevice,true);
    float ms=float(clockMs()-t0);renderMs=renderMs*.95f+ms*.05f;renderPeak=max(renderPeak*.985f,ms);
  }
+#ifdef RODINA_ASI
+ nativeLight();
+#endif
  originalEffects();
 }
 }

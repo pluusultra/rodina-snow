@@ -28,6 +28,7 @@ float4 tyreHeight : register(c32);
 float4 winter : register(c33); // wind, time, stream texture, daylight
 float4 freshStep[4] : register(c36);
 float4 stepZ : register(c40);
+float4 particles : register(c42);
 float4 stepCount : register(c41);
 struct OUT {float4 p:POSITION;float3 w:TEXCOORD0;float4 m:TEXCOORD1;float d:TEXCOORD2;};
 OUT vertex(float4 p:POSITION,float4 attr:COLOR0){
@@ -57,15 +58,20 @@ float4 noise4(float2 p){
  return tex2Dlod(lattice,float4((i+u+.5)/256,0,0));
 }
 float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
- if(m.r<.02){
-   if(m.r>.002){
+ if(particles.x>.5){
+   float code=round(m.r*255);
+   if(code==1){
      float2 uv=float2(m.g,frac(m.b*3-winter.y*2.8));
      float4 jet=tex2Dlod(streamMap,float4(uv,0,0));
      float edge=1-smoothstep(.18,.5,abs(m.g-.5));
      return float4(float3(1,.81,.19)*(.93+.07*jet.r),m.a*edge*lerp(.85,.55+.45*jet.a,winter.z));
    }
    float2 q=m.gb*2-1;
-   return float4(float3(.89,.94,1)*(.42+.58*winter.w),m.a*(1-smoothstep(.12,1,dot(q,q))));
+   float warm=step(128,code);
+   float lit=saturate((code-2-126*warm)/125);
+   float3 tint=lerp(float3(.96,.98,1),float3(1,.87,.61),warm);
+   float3 color=lerp(float3(.89,.94,1)*(.42+.58*winter.w),tint,lit);
+   return float4(color,saturate(m.a*(1+.65*lit))*(1-smoothstep(.12,1,dot(q,q))));
  }
  bool drift=m.r>.89 && m.r<.92;
  float ink=drift?1-m.b:0;
@@ -129,7 +135,10 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  s+=.25*smoothstep(90,450,dist)*smoothstep(.55,.9,level);
  float soft=lerp(.13,.26,1-detail);
  float cover=smoothstep(field-soft,field+soft,s*1.7)*smoothstep(0,.04,level);
- float thin=lerp(.5,1,smoothstep(.04,.5,s));
+ // A translucent dusting settles between clumps before they merge.
+ float powder=smoothstep(.012,.24,level)*(.16+.22*speck)*rock*(1-.65*asphalt);
+ cover=max(cover,powder);
+ float thin=lerp(.26,1,smoothstep(.01,.5,s));
  float packed=lerp(1,.94-.38*slush,asphalt)*(1-.12*walk*fine);
  float alpha=wear*cover*thin*m.a*packed*lerp(.78,1,rock);
  // Grass and terrain use kinds 255 and 205. Keep full winter cover opaque at eaves.

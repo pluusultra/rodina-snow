@@ -14,5 +14,9 @@ cl %FLAGS% tests\tests.cpp /Fobuild\tests.obj /Febuild\tests.exe d3d9.lib user32
 pushd build
 tests.exe || exit /b 1
 popd
+cl %FLAGS% tests\light.cpp /Fobuild\light.obj /Febuild\light.exe d3d9.lib user32.lib || exit /b 1
+pushd build
+light.exe || exit /b 1
+popd
 echo PASS tests
 exit /b 0
