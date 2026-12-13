@@ -117,9 +117,44 @@ int main(int argc,char** argv){
     int hx,hy;pixel({0,20,.4f},hx,hy);int beamAir=int((after[hy*W+hx]>>8)&255)-int((flat[hy*W+hx]>>8)&255);
     printf("shaft adds up to %d in %d of 4 samples, headlight beam in air %d\n",airMax,air,beamAir);
     assert(air>=3&&airMax>=3);
+    // Measure alternating bright/dark pixels in the lamp core over the sky.
+    int ripple=0;
+    for(float z:{5.5f,5.25f,5.f,4.75f,4.5f}){
+        int x,y;pixel({9,22,z},x,y);
+        auto shaftGreen=[&](int i){return int((after[i]>>8)&255)-int((flat[i]>>8)&255);};
+        for(int i=y*W+x-3;i<=y*W+x+3;i++)
+            ripple=max(ripple,abs(shaftGreen(i-1)-2*shaftGreen(i)+shaftGreen(i+1)));
+    }
+    printf("Lamp shaft ripple %d/255\n",ripple);
+    assert(ripple<=4);
+    assert(glow::poleFill(1290,{.039f,-.049f,3.897f},0));
+    for(float x:{-2.99f,2.98f})assert(!glow::poleFill(1290,{x,.01f,5.32f},4));
+    assert(!glow::poleFill(1291,{0,0,3.9f},0));
+    // Cross both sides of the cone, including the old pyramid boundary.
+    int edgeJump=0;
+    for(float z:{4.8f,4.4f,4.f,3.6f}){
+        int x,y;pixel({9,22,z},x,y);
+        auto greenGain=[&](int i){return int((after[i]>>8)&255)-int((flat[i]>>8)&255);};
+        for(int i=y*W+x-W/12;i<y*W+x+W/12;i++)
+            edgeJump=max(edgeJump,abs(greenGain(i)-greenGain(i+1)));
+    }
+    printf("Lamp edge step %d/255\n",edgeJump);
+    assert(edgeJump<=6);
     if(!bench){
-        // Twin headlights on a pale surface, with a panel above lamp height.
+        // Look horizontally just above the road. No part of this ray can
+        // reach the upper cone, so a short shaft leaves a dark gap here.
         scene.resize(6);
+        auto contactView=view;
+        view=lookAt({0,-4,.25f},{0,22,.25f});glow::view=view;
+        auto tall=lamp;tall.p={0,22,11.344f};tall.range=24;
+        glow::list={tall};
+        glow::cfg.shafts=false;render(true);auto noShaft=read();
+        glow::cfg.shafts=true;render(true);auto withShaft=read();
+        int contact=green(withShaft,{0,22,.25f})-green(noShaft,{0,22,.25f});
+        printf("1290 shaft at 25 cm above road: +%d/255\n",contact);
+        assert(contact>=3);
+        view=contactView;glow::view=view;
+        // Twin headlights on a pale surface, with a panel above lamp height.
         for(auto& v:scene)v.c=0xff909090;
         box(scene,1,7,0,3,7.1f,1.6f,0xff404040);
         auto pair=head;pair.twin=.7f;pair.intensity=6;pair.shadow=false;
@@ -223,9 +258,9 @@ int main(int argc,char** argv){
         view=glow::view=savedView;
         printf("Camera sweep: %d samples, worst false shadow %d/255\n",samples,worst);
         assert(samples>1000 && worst<=3);
-        assert(glow::lampFade(260,1000,true)==0 && glow::lampFade(140,1000,true)==1);
+        assert(glow::lampFade(360,1000,true)==0 && glow::lampFade(140,1000,true)==1);
         assert(glow::lampFade(80,0,true)==0 && abs(glow::lampFade(80,325,true)-.5f)<.001f);
-        for(int i=0;i<70;i++)
+        for(int i=0;i<100;i++)
             glow::lamps.push_back({{0,10.f+i*9,6},{1,.8f,.5f},18,13,true,clockMs()-1000});
         glow::gather({0,0,3},nullptr);
         int shafts=0;float farthest=0,previous=14;
@@ -234,11 +269,19 @@ int main(int argc,char** argv){
             farthest=max(farthest,l.dist);shafts+=l.shaft;
         }
         printf("Lamp row: %zu pools, %d shafts, last %.1f m intensity %.3f\n",glow::list.size(),shafts,farthest,previous);
-        assert(farthest>380 && farthest<401 && previous<1 && glow::list.size()<=72 && shafts<=20);
+        assert(farthest>575 && farthest<601 && previous<1 && glow::list.size()<=96 && shafts==48);
         glow::gather({0,0,3},nullptr,45);
-        assert(glow::list.back().dist>550 && glow::list.back().dist<581);
+        assert(glow::list.back().dist>750 && glow::list.back().dist<781);
         assert(glow::lampScore({300,0,0},300,45)==300);
         printf("Fast driving: last lamp %.1f m\n",glow::list.back().dist);
+        glow::lamps.clear();
+        for(int i=0;i<32;i++)for(float x:{-3.f,3.f})
+            glow::lamps.push_back({{x,15.f+i*30,11.34f},{1,.8f,.5f},24,13,true,clockMs()-1000});
+        glow::gather({0,0,3},nullptr,45);
+        float lastShaft=0;
+        for(auto& l:glow::list)if(l.shaft)lastShaft=max(lastShaft,l.dist);
+        printf("Paired lamp road: last shaft %.1f m\n",lastShaft);
+        assert(lastShaft>650 && lastShaft<780);
         glow::lamps.clear();
         FILE* bmp=nullptr;fopen_s(&bmp,"sign.bmp","wb");
         if(bmp){

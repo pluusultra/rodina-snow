@@ -28,6 +28,7 @@ float4 tyreHeight : register(c32);
 float4 winter : register(c33); // wind, time, stream texture, daylight
 float4 freshStep[4] : register(c36);
 float4 stepZ : register(c40);
+float4 mountainLimits : register(c43);
 float4 particles : register(c42);
 float4 stepCount : register(c41);
 struct OUT {float4 p:POSITION;float3 w:TEXCOORD0;float4 m:TEXCOORD1;float d:TEXCOORD2;};
@@ -77,7 +78,9 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  float ink=drift?1-m.b:0;
  if(drift)m.b=1;
  float dist=length(eye.xyz-w);
- clip(range.y-dist);
+ bool mountain=abs(m.r-254.0/255.0)<.0019;
+ float2 fade=mountain?mountainLimits.xy:range.xy;
+ clip(fade.y-dist);
  float2 p=float2(w.x*.82+w.y*.57,w.y*.82-w.x*.57);
  // Distance only widens soft edges; the pattern itself is the same at every distance, so no
  // ring of changing detail follows the player.
@@ -92,7 +95,7 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  float grain=.5;
  if(nearFade>0)grain=lerp(.5,noise4(p*12.5+ridge*3).r,nearFade);
  float level=setup.x;
- float rock=smoothstep(.32,.78,m.b);
+ float rock=mountain?1:smoothstep(.32,.78,m.b);
  // Radar classes: asphalt keeps a flat, packed, slightly grey layer; yards are trodden.
  float2 rt=float2((w.x-roads.y)*roads.x-window.x,(roads.z-w.y)*roads.x-window.y)*window.z;
  float rv=0,patch=.5,slush=0;
@@ -203,5 +206,5 @@ float4 pixel(float3 w:TEXCOORD0,float4 m:TEXCOORD1,float vd:TEXCOORD2):COLOR0{
  // Same linear fog as the game world, so the far edge blends into the horizon.
  float fog=range.z>0?saturate((vd-setup.z)/max(1,setup.w-setup.z)):smoothstep(setup.z,setup.w,dist)*.09;
  fog=max(fog,smoothstep(12,105,dist)*saturate(winter.x-1.1)*.85);
- return float4(lerp(snow,sky.rgb,fog),alpha*(1-smoothstep(range.x,range.y,dist)));
+ return float4(lerp(snow,sky.rgb,fog),alpha*(1-smoothstep(fade.x,fade.y,dist)));
 }

@@ -15,7 +15,7 @@
 - /rsnow light, normal, heavy, blizzard или calm
 - /rsnow depth 0–300, distance 60–140 или tracks 10–36
 - /rsnow physics on/off, trees on/off или objects on/off
-- /rsnow status, /rsnow here, /piss, /rsnow piss anton
+- /rsnow status, /rsnow here, /piss, /piss anton, /rsnow piss anton
 
 ## Ночной свет
 

@@ -206,7 +206,7 @@ Vec unit(Vec a){float l=sqrtf(dot(a,a));return l>1e-6f?a*(1/l):Vec{0,0,1};}
 
 // Lamps from the 2DFX lights of streamed buildings and objects, rescanned in the background of play.
 struct Lamp {Vec p,color;float range,intensity;bool high;double firstSeen=0;};
-constexpr float lampScan=660.f,lampReach=260.f;
+constexpr float lampScan=900.f,lampReach=360.f;
 struct LocalLamp {Vec p,color;float range,intensity;bool high;};
 vector<Lamp> lamps;
 unordered_map<int,vector<LocalLamp>> modelLamps;
@@ -242,6 +242,9 @@ bool makeLamp(Vec p,int r,int g,int b,float range,float size,float height,LocalL
 const float bakedLamps[][9]={
 #include "../assets/RodinaSnow.lamps.inc"
 };
+bool poleFill(int id,Vec p,float size){
+    return id==1290 && hypotf(p.x,p.y)<.5f && size==0;
+}
 void learnModel(int id,BYTE* info){
     int n=effectCount(info); // geometry effects count only while the model is loaded
     if(n<0)return;
@@ -252,7 +255,7 @@ void learnModel(int id,BYTE* info){
         if(!fx||!readEffect(fx,e)||e[0xC]!=0)continue;
         Vec p;memcpy(&p,e,12);float range,size;memcpy(&range,e+0x18,4);memcpy(&size,e+0x1C,4);
         if(!isfinite(p.x)||!isfinite(p.y)||!isfinite(p.z)||abs(p.x)>60||abs(p.y)>60||p.z<.5f||p.z>40)continue;
-        if(!(range>=3||size>=.75f))continue;
+        if(poleFill(id,p,size)||!(range>=3||size>=.75f))continue;
         LocalLamp l;
         if(!makeLamp(p,e[0x10],e[0x11],e[0x12],range,size,p.z,l))continue;
         bool twin=false;
@@ -439,13 +442,13 @@ void bounds(const Light& l,Vec& lo,Vec& hi){
 }
 float settled=0;
 float lampFade(float distance,double ageMs,bool high){
-    return smooth(0,650,float(ageMs))*(1-smooth(high?155.f:65.f,high?lampReach:115.f,distance));
+    return smooth(0,650,float(ageMs))*(1-smooth(high?205.f:65.f,high?lampReach:115.f,distance));
 }
 // Rank and fade distant lamps in camera space, preserving near-field distances.
 float lampScore(Vec delta,float d,float speed){
     if(d<=130)return d;
     float ahead=smooth(.65f,.96f,dirView(delta).z*proj._34/d);
-    float reach=lampReach+ahead*(140.f+180.f*clamp(speed/45.f,0.f,1.f));
+    float reach=lampReach+ahead*(240.f+180.f*clamp(speed/45.f,0.f,1.f));
     return 130+(d-130)*(lampReach-130)/(reach-130);
 }
 void gather(Vec eye,BYTE* player,float speed=0){
@@ -478,16 +481,17 @@ void gather(Vec eye,BYTE* player,float speed=0){
         if(d>=(l.high?lampReach:115.f)||!scissor(lo,hi,r))continue;
         order.push_back({l.high?d:d*1.85f,i});
     }
-    constexpr size_t limit=72;
+    constexpr size_t limit=96;
+    constexpr int shaftLimit=48;
     size_t n=min(order.size(),limit);
     partial_sort(order.begin(),order.begin()+min(n+1,order.size()),order.end());
     // Feather at the local budget boundary as well as the draw distance.
     float edge=order.size()>n?order[n].first:1e5f;
-    float shaftEdge=230.f,shadowEdge=32.f;
+    float shaftEdge=lampReach,shadowEdge=32.f;
     int tall=0;
     for(size_t k=0;k<n;k++)if(lamps[order[k].second].high){
         if(++tall==3)shadowEdge=min(shadowEdge,order[k].first);
-        if(tall==21){Vec delta=lamps[order[k].second].p-eye;shaftEdge=min(shaftEdge,hypotf(delta.length(),delta.z));break;}
+        if(tall==shaftLimit+1){shaftEdge=min(shaftEdge,order[k].first);break;}
     }
     const double now=clockMs();
     int shadows=0,shafts=0;
@@ -498,10 +502,11 @@ void gather(Vec eye,BYTE* player,float speed=0){
         float fade=lampFade(s.high?order[k].first:l.dist,now-s.firstSeen,s.high)*(1-smooth(.82f*edge,edge,order[k].first));
         if(fade<.001f)continue;
         l.intensity*=fade;
-        l.shaftFade=1-smooth(.70f*shaftEdge,shaftEdge,l.dist);
+        // Use the same camera-weighted distance for selection and fading.
+        l.shaftFade=1-smooth(.68f*shaftEdge,shaftEdge,order[k].first);
         l.shadowFade=1-smooth(.80f*shadowEdge,shadowEdge,l.dist);
         l.shadow=cfg.shadows&&s.high&&shadows<2&&l.shadowFade>0;shadows+=l.shadow;
-        l.shaft=s.high&&shafts<20&&l.shaftFade>0;shafts+=l.shaft;
+        l.shaft=s.high&&shafts<shaftLimit&&l.shaftFade>0;shafts+=l.shaft;
         list.push_back(l);
     }
     shownLamps=int(list.size())-shownCars;
@@ -624,10 +629,15 @@ void draw(IDirect3DDevice9* d){
         for(auto& l:list){
             if(!l.shaft)continue;
             bool head=l.kind<2;
-            float len=head?(l.kind>0?45.f:28.f):9.5f,r=head?len*.55f:8.5f;
+            // Enclose the whole lamp cone; cutting it at r=8.5 exposes pyramid edges.
+            constexpr float outer=.62f;
+            // Model 1290 has 11.34 m between bulb and foot. Leave room for
+            // sloping roads and let scene depth terminate the visible shaft.
+            float len=head?(l.kind>0?45.f:28.f):clamp(l.range,9.5f,14.5f);
+            float r=head?len*.55f:len*sqrtf(1-outer*outer)/outer+.02f;
             Vec o=toView(l.p),dir=unit(dirView(l.dir)),right=unit(dirView(l.right)),up=unit(dirView(l.up));
             float k[20];
-            put(k,o,len);put(k+4,dir,head?0:.62f);put(k+8,right,l.kind);put(k+12,up,r);
+            put(k,o,len);put(k+4,dir,head?0:outer);put(k+8,right,l.kind);put(k+12,up,r);
             float fade=head?1.f:l.shaftFade;
             put(k+16,l.color*(head?(l.twin>0?.9f:.55f):1.f)*(l.intensity/12)*fade,density);
             d->SetPixelShaderConstantF(10,k,5);
@@ -671,7 +681,7 @@ void frame(){
     bool down=(GetAsyncKeyState(cfg.key)&0x8000)!=0;
     if(down&&!keyDown&&focused()&&ownCar){cfg.high=!cfg.high;winter::message("High beam %s",cfg.high?"on":"off");}
     keyDown=down;
-    if(cfg.lamps&&frames++%20==0){scanLamps(eye);knownLamps=int(lamps.size());}
+    if(cfg.lamps&&frames++%10==0){scanLamps(eye);knownLamps=int(lamps.size());}
     gather(eye,player);
     cacheFlakeLights();
     if(!list.empty())draw(d);

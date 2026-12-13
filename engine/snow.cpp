@@ -16,6 +16,7 @@ static double clockMs();
 namespace {
 constexpr int R=176,N=2*R+1;
 constexpr float step=.8f;
+constexpr float MOUNTAIN_RANGE=2000.f;
 constexpr float FAR_RANGE=1500.f;     // static snow cover draw distance (clamped by the game far plane)
 constexpr float ROAD_REACH=700.f;     // radar road classes are applied up to this distance
 struct Print {float x,y,z,dx,dy,strength;};
@@ -73,7 +74,9 @@ thread_local Body* bodyView=bodies;
 unsigned nextBody;
 struct Blade {float x,y,z,rx,ry,rz,half,bias,power,life;};
 struct Stroke {float x,y,z,power;};
+struct ExhaustZone {float x,y,z,fx,fy,half;};
 struct LocalEffects {
+ ExhaustZone exhaust[11]{}; // player and the ten nearest vehicles
  Blade blades[768]{};
  Stroke ink[640]{};
  Stain heat[STAINS]{};
@@ -575,13 +578,13 @@ bool usable(int i,int j,int k){
  float g0=groundZ[i],g1=groundZ[j],g2=groundZ[k];
  return max({g0,g1,g2})-min({g0,g1,g2})<=.65f&&max({a.z,b.z,c.z})-min({a.z,b.z,c.z})<=1.3f*max(1.f,depthScale);
 }
-void triangle(int i,int j,int k){mesh.push_back(verts[i]);mesh.push_back(verts[j]);mesh.push_back(verts[k]);}
+void triangle(vector<V>& mesh,int i,int j,int k){mesh.push_back(verts[i]);mesh.push_back(verts[j]);mesh.push_back(verts[k]);}
 }
 #include "snowVS.h"
 #include "snowPS.h"
 #include "snowMist.h"
-struct Tile {vector<V> v;float x,y,z,r,hx,hy,hz;unsigned id,parent,first;float ox=0,oy=0,oz=0;bool origin=false;};
-struct Chunk {int first=0,count=0;float x=0,y=0,z=0,hx=0,hy=0,hz=0,r=0;UINT verts=0;IDirect3DVertexBuffer9* vb=nullptr;unsigned used=0;};
+struct Tile {vector<V> v;float x,y,z,r,hx,hy,hz;unsigned id,parent,first;float ox=0,oy=0,oz=0;bool origin=false,mountain=false;int partner=-1,nextModel=-1;unsigned lastVisible=0;mutable int preferred=0;};
+struct Chunk {bool mountain=false;int first=0,count=0;float x=0,y=0,z=0,hx=0,hy=0,hz=0,r=0;UINT verts=0;IDirect3DVertexBuffer9* vb=nullptr;unsigned used=0;};
 static unsigned char resident[65536],residentSeen[65536];
 // Require consecutive misses before removing a previously loaded surface.
 static bool streamVisible(unsigned char& grace,bool found){
@@ -596,11 +599,47 @@ static float boxDist2(float x0,float y0,float z0,float hx,float hy,float hz,floa
  float a=max(0.f,abs(x0-x)-hx),b=max(0.f,abs(y0-y)-hy),c=max(0.f,abs(z0-z)-hz);
  return a*a+b*b+c*c;
 }
-static bool inRange(const Tile& t,float x,float y,float z,float range=FAR_RANGE){
+static bool inRange(const Tile& t,float x,float y,float z,float range=MOUNTAIN_RANGE){
+ if(!t.mountain)range=min(range,FAR_RANGE);
  return boxDist2(t.x,t.y,t.z,t.hx,t.hy,t.hz,x,y,z)<=range*range;
 }
 static vector<Tile> tiles;
 static vector<Chunk> chunks;
+// Match the rendered instance, not all copies of the same model across the map.
+static int firstModel[65536];
+static unsigned frameNumber=1;
+static void markVisible(unsigned id,float x,float y,float z){
+ if(tiles.empty())return;
+ for(int i=firstModel[id];i>=0;i=tiles[i].nextModel){
+   Tile& t=tiles[i];
+   if(abs(x-t.ox)<1.5f&&abs(y-t.oy)<1.5f&&abs(z-t.oz)<3.f)t.lastVisible=frameNumber;
+ }
+}
+static bool showSurface(const Tile& t,float x,float y,float z){
+
+ if(t.partner<0)return (t.lastVisible&&frameNumber-t.lastVisible<=6)||(resident[t.id]==1&&!(t.parent&&resident[t.parent]==1));
+ const auto& other=tiles[t.partner];
+ const auto& nearTile=t.parent?other:t;
+ const auto& farTile=t.parent?t:other;
+ // A missing render list during fast movement must not undo the last observed
+ // switch. An explicit new selection wins immediately, even before refresh().
+ auto age=[](const Tile& a){return a.lastVisible?frameNumber-a.lastVisible:UINT_MAX;};
+ unsigned n=age(nearTile),f=age(farTile);
+ if(min(n,f)<=6){
+   if(n!=f)nearTile.preferred=n<f?1:-1;
+   return t.parent?f<=n:n<=f;
+ }
+ bool detail=resident[nearTile.id]==1,lod=resident[farTile.id]==1;
+ if(!detail&&!lod)return false;
+ if(detail&&lod&&nearTile.mountain){
+   // Keep the last selection inside the transition band if the client's
+   // render list is unavailable. A real visibility event always wins.
+   float radius=300.f+20.f*nearTile.preferred;
+   detail=boxDist2(nearTile.ox,nearTile.oy,nearTile.oz,0,0,0,x,y,z)<=radius*radius;
+   nearTile.preferred=detail?1:-1;
+ }
+ return t.parent?!detail:detail;
+}
 // Is the map instance of each tile still in the game world? The server may remove buildings
 // (RemoveBuildingForPlayer) and put its own objects there: the snow of a removed building would
 // hang in the air. Indexed like tiles; 1 = present (also when the check is not possible).
@@ -1088,12 +1127,29 @@ static void regroup(){
  auto cell=[](const Tile& t){return (int64_t(floorf(t.y/160.f))<<32)+int64_t(int(floorf(t.x/160.f))+100000);};
  stable_sort(tiles.begin(),tiles.end(),[&](const Tile&a,const Tile&b){return cell(a)<cell(b);});
  releaseChunks();
+ fill_n(firstModel,65536,-1);
+ for(int i=0;i<int(tiles.size());++i){
+   auto& t=tiles[i];t.partner=-1;t.lastVisible=0;t.preferred=0;
+   t.nextModel=firstModel[t.id];firstModel[t.id]=i;
+ }
+ // Same 50 m limit as the IPL links in bake.cjs. Never pair across instances.
+ for(int i=0;i<int(tiles.size());++i){
+   auto& t=tiles[i];if(!t.origin||!t.parent)continue;
+   int match=-1;float best=50.f*50.f;
+   for(int j=firstModel[t.parent];j>=0;j=tiles[j].nextModel){
+     auto& a=tiles[j];if(!a.origin||a.parent)continue;
+     float d=boxDist2(a.ox,a.oy,a.oz,0,0,0,t.ox,t.oy,t.oz);
+     if(d<best){best=d;match=j;}
+     else if(d==best)match=-1;
+   }
+   if(match>=0&&tiles[match].partner<0){t.partner=match;tiles[match].partner=i;}
+ }
  vector<Chunk> groups;
  for(int i=0;i<int(tiles.size());){
    Chunk c;c.first=i;int64_t key=cell(tiles[i]);
    float lx=1e9f,ly=lx,lz=lx,hx=-lx,hy=hx,hz=hx;
    while(i<int(tiles.size())&&cell(tiles[i])==key){
-     auto& t=tiles[i];t.first=c.verts;c.verts+=UINT(t.v.size());
+     auto& t=tiles[i];c.mountain|=t.mountain;t.first=c.verts;c.verts+=UINT(t.v.size());
      lx=min(lx,t.x-t.hx);hx=max(hx,t.x+t.hx);ly=min(ly,t.y-t.hy);hy=max(hy,t.y+t.hy);lz=min(lz,t.z-t.hz);hz=max(hz,t.z+t.hz);
      i++;
    }
@@ -1124,6 +1180,7 @@ API int snow_load(const char* path){
  float lx=1e6f,ly=lx,lz=lx,hx=-lx,hy=hx,hz=hx;
  for(auto& p:t.v){
  if(!(abs(p.x)<50000&&abs(p.y)<50000&&abs(p.z)<5000))return -2;
+ if(((p.color>>16)&255)==254)t.mountain=true;
  p.z+=.042f;if(!exposure)p.color|=0xff000000;
  lx=min(lx,p.x);hx=max(hx,p.x);ly=min(ly,p.y);hy=max(hy,p.y);lz=min(lz,p.z);hz=max(hz,p.z);
  }
@@ -1227,7 +1284,7 @@ static float footBank(float h){return waist(h)*min(.245f,.215f*h);}
 static uint8_t pigment[S*S],meltDepth[S*S];
 static int16_t shove[S*S]; // signed height change, millimetres
 static bool hasInk=false,hasBlade=false;
-static void stampTriangle(int a,int b,int c,int x0,int y0,int sign,int div,bool coarseRow=false,bool coarseCol=false){
+static void stampTriangle(vector<V>& mesh,int a,int b,int c,int x0,int y0,int sign,int div,bool coarseRow=false,bool coarseCol=false){
  if(!usable(a,b,c))return;
  auto A=verts[a],B=verts[b],C=verts[c];
  auto ink=[](int x,int y){
@@ -1474,6 +1531,7 @@ static void preload(){
  const float ox=(cx-P)*step,oy=(cy-P)*step;
  auto raster=[&](const V& a,const V& b,const V& c,unsigned model,int ti){
      int kind=(a.color>>16)&255;
+     if(kind==254)kind=255;
      if(kind==200&&ti>=0){
        curbEdge(a,b,ti);curbEdge(b,c,ti);curbEdge(c,a,ti);
        return;
@@ -1695,7 +1753,27 @@ static void bodyCuts(){
  }
 }
 #include "interaction.inl"
-static size_t terrainSize;
+static size_t terrainSize,exhaustStart;
+// Keep the original road/car depth under exhaust sprites. Only divert nearby
+// cells on this level, never the entire trail left by a moving vehicle.
+static bool exhaustCell[N*N];
+static vector<V> exhaustMesh;
+static void markExhaust(){
+ memset(exhaustCell,0,sizeof exhaustCell);
+ for(auto z:effects->exhaust){
+   if(z.half<=0)continue;
+   int ii=int(roundf(z.x/step))-cx+R,jj=int(roundf(z.y/step))-cy+R;
+   int radius=int(ceilf((z.half+4)/step));
+   for(int j=max(0,jj-radius);j<=min(N-2,jj+radius);j++)
+   for(int i=max(0,ii-radius);i<=min(N-2,ii+radius);i++){
+     int k=j*N+i;
+     float x=(cx+i-R+.5f)*step-z.x,y=(cy+j-R+.5f)*step-z.y;
+     float back=-x*z.fx-y*z.fy;
+     if(back<-.8f||back>3.6f||abs(x*z.fy-y*z.fx)>z.half+.55f)continue;
+     if(good[k]&&abs(groundZ[k]-z.z)<1.4f)exhaustCell[k]=true;
+   }
+ }
+}
 // New ray results and streamed models change the drift a little at a time instead of in one
 // frame: heights and alpha move towards the new values over about half a second. A cell seen for
 // the first time (teleport, the far edge) takes its values at once; a new surface fades in.
@@ -1888,9 +1966,11 @@ static void drifts(){
  }
  bodyCuts();
  localEffects();
+ markExhaust();exhaustMesh.clear();
  for(int j=0;j<N-1;j++)for(int i=0;i<N-1;i++){
    int a=j*N+i,b=a+1,c=a+N,d=a+N+1;
    if(!good[a]&&!good[b]&&!good[c]&&!good[d])continue;
+   auto& batch=exhaustCell[a]?exhaustMesh:mesh;
    // Close exposed edges down to their own ground, never span a step.
    auto skirt=[&](int u,int v,int off){
      if(!good[u]||!good[v]||broken(u,v)||max(relief[u],relief[v])<.022f)return;
@@ -1898,7 +1978,7 @@ static void drifts(){
      V A=verts[u],B=verts[v],C=A,D=B;
      C.z=groundZ[u]+.01f;D.z=groundZ[v]+.01f;
      // Opaque base closes the vertical lip where the ground has no baked layer.
-     mesh.insert(mesh.end(),{A,B,C,C,B,D});
+     batch.insert(batch.end(),{A,B,C,C,B,D});
    };
    if(good[a]&&good[b]&&good[c]&&good[d]&&!broken(a,b)&&!broken(a,c)&&!broken(b,d)&&!broken(c,d)&&max({relief[a],relief[b],relief[c],relief[d]})>.022f){
      if(i>0)skirt(a,c,-1);
@@ -1911,8 +1991,8 @@ static void drifts(){
    if(!(t1&&t2)){
      bool alt1=usable(a,b,d),alt2=usable(a,d,c);
      if(int(alt1)+int(alt2)>int(t1)+int(t2)){
-       if(alt1)triangle(a,b,d);
-       if(alt2)triangle(a,d,c);
+       if(alt1)triangle(batch,a,b,d);
+       if(alt2)triangle(batch,a,d,c);
        continue;
      }
    }
@@ -1927,13 +2007,15 @@ static void drifts(){
      };
      int div=divOf(i,j);
      auto coarse=[&](int ii,int jj){return div==16&&divOf(ii,jj)==8;};
-     stampTriangle(a,b,c,x,y,1,div,coarse(i,j-1),coarse(i-1,j));
-     stampTriangle(d,c,b,x+16,y+16,-1,div,coarse(i,j+1),coarse(i+1,j));
+     stampTriangle(batch,a,b,c,x,y,1,div,coarse(i,j-1),coarse(i-1,j));
+     stampTriangle(batch,d,c,b,x+16,y+16,-1,div,coarse(i,j+1),coarse(i+1,j));
      continue;
    }
-   if(t1)triangle(a,b,c);
-   if(t2)triangle(b,d,c);
+   if(t1)triangle(batch,a,b,c);
+   if(t2)triangle(batch,b,d,c);
  }
+ exhaustStart=mesh.size();
+ mesh.insert(mesh.end(),exhaustMesh.begin(),exhaustMesh.end());
 }
 static double clockMs(){
  static LARGE_INTEGER f{};if(!f.QuadPart)QueryPerformanceFrequency(&f);
@@ -1954,7 +2036,7 @@ static Job job;
 static volatile LONG jobState=0;      // 0 idle, 1 building, 2 ready to upload
 static HANDLE jobEvent=nullptr;
 static double lastJobStart=-1e9;
-static size_t drawnSize=0;            // vertices of the published drift mesh
+static size_t drawnSize=0,drawnExhaustStart=0;            // vertices of the published drift mesh
 static bool asyncBuild=true;
 static void timeBuild(double t0){
  float ms=float(clockMs()-t0);buildMs=buildMs*.9f+ms*.1f;peakBuildMs=max(peakBuildMs*.995f,ms);
@@ -1985,7 +2067,7 @@ static void publish(){
  memcpy(published,sampling,sizeof sampling);sampleX=job.cx;sampleY=job.cy;depthReady=true;
  if(queuedContact){trackDelay=float(clockMs()-queuedContact);queuedContact=0;}
  bakedPrint=job.printEnd;++builds;builtChanges=job.changes;builtFrame=job.frame;builtAmount=job.amount;
- builtTrackDistance=job.tracks;builtCx=job.cx;builtCy=job.cy;builtPz=job.pz;drawnSize=terrainSize;
+ builtTrackDistance=job.tracks;builtCx=job.cx;builtCy=job.cy;builtPz=job.pz;drawnSize=terrainSize;drawnExhaustStart=exhaustStart;
 }
 static bool startJob(){
  if(!jobEvent){
@@ -2039,7 +2121,7 @@ bool stale(){
 struct Spray {float x,y,z,vx,vy,vz,t,size;};
 static Spray spray[512];
 static unsigned sprayHead;
-static float jet[6],jetUntil=-1;
+static float jet[6],jetUntil=-1,jetForwardX=0,jetForwardY=1;
 static D3DMATRIX billboard{};
 // Small world-space cache from the preceding light pass. No extra draws.
 struct FlakeLight {float x,y,z,dx,dy,dz,power;bool lamp;};
@@ -2109,10 +2191,17 @@ static void buildFlakes(){
         int((dust?49:195)*smooth(1-t/life)*smooth((z-s.z+.08f)/.11f)));
  }
  if(jetUntil>=seconds){
-   float dx=jet[3]-jet[0],dy=jet[4]-jet[1],len=max(.01f,hypotf(dx,dy));
+   float fx=.8f*jetForwardX,fy=.8f*jetForwardY;
+   float dx=jet[3]-jet[0]-fx,dy=jet[4]-jet[1]-fy,dz=jet[5]-jet[2];
    auto edge=[&](float t,float side){
      float r=side*(.0065f+.004f*t);
-     return V{jet[0]+t*dx-r*dy/len,jet[1]+t*dy+r*dx/len,jet[2]+t*(jet[5]-jet[2])+.84f*t*(1-t),
+     // Keep the first 10 cm aligned with the player. Bend continuously
+     // toward the pen and orient the ribbon across the local tangent.
+     float u=max(0.f,(t-.125f)/.875f),bend=u*u*(2-u);
+     float slope=u*(4-3*u)/.875f;
+     float tx=fx+dx*slope,ty=fy+dy*slope,len=max(.01f,hypotf(tx,ty));
+     return V{jet[0]+t*fx+dx*bend-r*ty/len,jet[1]+t*fy+dy*bend+r*tx/len,
+       jet[2]-.04f*t+(dz+.04f)*u*u,
        D3DCOLOR_ARGB(203,1,side>0?255:0,int(t*255))};
    };
    for(int i=0;i<32;i++){
@@ -2167,7 +2256,15 @@ bool hedgeModel[65536]{};
 vector<int> treeModels;
 vector<string> treeNames;
 bool treesOn=true,treesBroken=false;
-float treeTarget=0;
+float treeTarget=0,grassTarget=0;
+// Shared ground dictionary and its LOD. Exact names only: exclude roads,
+// fences, cliffs and any unrelated textures from the same dictionaries.
+bool snowGrass(const char* name){
+ if(!_strnicmp(name,"lod_",4))name+=4;
+ for(auto key:{"dr_grass_1","dr_grass_1_bl_3","dr_grass_3","dr_grass_3_d","dr_hv128_bl_3","newgrassbrnles","grass1_a"})
+   if(!_stricmp(name,key))return true;
+ return false;
+}
 struct FoundTex {void* rw;void* raster;int width;char name[32];};
 // Stages of the last pass, for /rsnow status: model infos, TXDs loaded, textures, name matches,
 // D3D textures found, managed DXT/ARGB, tinted; raster offset of the D3D texture.
@@ -2350,7 +2447,7 @@ void* textureVtable=nullptr;
 int rasterOffset=0;
 int treeCount=0,treeTinted=0;
 // target 0..1; budget: textures to (re)write in this call, <0 = all.
-void treeUpdate(float target,int budget){
+void treeUpdate(float foliage,int budget,float grass=0){
  if(treesBroken||treeModels.empty()||!textureVtable)return;
  static FoundTex found[16384];
  memset(treeDiag,0,sizeof treeDiag);
@@ -2360,7 +2457,9 @@ void treeUpdate(float target,int budget){
  for(auto& t:treeTex)t.seen=false;
  int count=0,tinted=0;
  for(int i=0;i<n;i++){
-   bool wanted=false;
+   bool ground=snowGrass(found[i].name);
+   float target=ground?grass:foliage;
+   bool wanted=ground;
    for(auto& name:treeNames)if(!_stricmp(name.c_str(),found[i].name)){wanted=true;break;}
    if(!wanted)continue;
    treeDiag[3]++;
@@ -2375,20 +2474,20 @@ void treeUpdate(float target,int budget){
    if(!e){treeTex.push_back({});e=&treeTex.back();e->rw=found[i].rw;e->tex=tex;}
    string name=found[i].name;
    for(char& c:name)if(c>='A'&&c<='Z')c+=32;
-   e->hedge=name.find("bush")!=string::npos||name.find("hedge")!=string::npos||
+   e->hedge=ground||name.find("bush")!=string::npos||name.find("hedge")!=string::npos||
      name.find("leaf")!=string::npos||name.find("leaves")!=string::npos||
      name=="birch_texture_1"||name=="pberk2"||name=="abies"||name=="abies3"||name=="vetvicky";
-   e->seen=true;count++;
+   e->seen=true;if(!ground)count++;
    // A reloaded texture (streamed out and in again) has its original data back.
    if(!e->orig.empty()&&e->applied>0&&currentSig(*e)!=e->sig){e->orig.clear();e->applied=0;}
-   if(abs(e->applied-target)>.001f&&budget!=0){
+   if(abs(e->applied-target)>.001f&&(ground||budget!=0)){
      if(e->orig.empty()&&target<=0){e->applied=0;continue;}
-     if(tintTexture(*e,target)&&budget>0)budget--;
+     if(tintTexture(*e,target)&&!ground&&budget>0)budget--;
    }
-   if(e->applied>0)tinted++;
+   if(!ground&&e->applied>0)tinted++;
  }
  treeTex.erase(remove_if(treeTex.begin(),treeTex.end(),[](const TreeTex& t){return !t.seen;}),treeTex.end());
- if(target<=0)for(auto& t:treeTex)if(t.applied<=0)t.orig.clear();
+ for(auto& t:treeTex)if(t.applied<=0)t.orig.clear();
  treeCount=count;treeTinted=tinted;treeDiag[6]=tinted;
 }
 }
@@ -2404,7 +2503,10 @@ API int snow_trees(const char* path){
    else if(line[0]=='t'&&line[1]==' '&&line[2])treeNames.push_back(line+2);
  }
  if(!f.complete()){treeModels.clear();treeNames.clear();return -2;}
- return int(treeModels.size());
+ // Resolve land_rodina and LOD_land via their model info, even when the
+ // mountain itself references a different TXD with inherited materials.
+ treeModels.push_back(10972);treeModels.push_back(10973);
+ return int(treeModels.size())-2;
 }
 API void snow_trees_enable(int on){treesOn=on!=0;}
 API int snow_trees_state(int* tinted){if(tinted)*tinted=treeTinted;return treesBroken?-1:treeCount;}
@@ -2453,6 +2555,7 @@ static void lostDevice(){
 API void snow_release(){
  // Give the trees their own textures back (needs no device: managed textures).
  if(!treeTex.empty())treeUpdate(0,-1);
+ grassTarget=0;
  if(vs)vs->Release();if(ps)ps->Release();if(mistPS){mistPS->Release();mistPS=nullptr;}if(tex)tex->Release();if(feet)feet->Release();
  if(jetTex){jetTex->Release();jetTex=nullptr;}
  if(roadTex)roadTex->Release();if(driftVB)driftVB->Release();if(dynVB)dynVB->Release();dynVB=nullptr;dynCapacity=0;dynUploaded=0;if(saved)saved->Release();if(lattice)lattice->Release();
@@ -2512,7 +2615,10 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
    // Trees whiten with the snow level, in 5% steps; a few textures per pass, including newly streamed hedges.
    static unsigned treeFrame=0;
    float t=treesOn?smooth((amount-.04f)/.76f):0.f;t=roundf(t*20)/20;
-   if(++treeFrame%12==0||(t!=treeTarget&&treeFrame%5==0)){treeTarget=t;treeUpdate(t,6);}
+   float grass=roundf(20*smooth((amount-.25f)/.60f))/20;
+   if(++treeFrame%12==0||grass!=grassTarget||(t!=treeTarget&&treeFrame%5==0)){
+     treeTarget=t;grassTarget=grass;treeUpdate(t,6,grass);
+   }
  }
  bool wantJob=false;
  if(!asyncBuild){if(stale())build();}
@@ -2633,6 +2739,9 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
  dev->SetVertexShaderConstantF(8,&proj._11,4);
  float farPlane=abs(proj._33-proj._34)>1.e-7f?abs(proj._43/(proj._33-proj._34)):1500.f;
  float range=clamp(farPlane,1.f,FAR_RANGE);
+ float mountainRange=clamp(farPlane,1.f,MOUNTAIN_RANGE);
+ float mountainLimits[4]={mountainRange*.97f,mountainRange};
+ dev->SetPixelShaderConstantF(43,mountainLimits,1);
  float cfg[4]={amount,light,min(140.f,range*.8f),range};
  if(gameFog){cfg[2]=fogStart;cfg[3]=fogEnd;}
  float sky[4]={.69f*light,.78f*light,.85f*light,1};
@@ -2695,18 +2804,20 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
  };
  if(amount>0){
    // Buffers live while the chunk is in range, seen or not: turning the camera costs nothing.
-   // Missing ones are filled one per frame, nearest first, also outside the view.
+   // Preload ahead of the camera. Visible surfaces can draw directly until uploaded.
    double c0=clockMs();
    Chunk* next=nullptr;float nextD=1e30f;
    for(auto& ch:chunks){
      float d2=boxDist2(ch.x,ch.y,ch.z,ch.hx,ch.hy,ch.hz,eye[0],eye[1],eye[2]);
-     if(d2>(range+300)*(range+300)){if(ch.vb){ch.vb->Release();ch.vb=nullptr;}continue;}
-     if(!ch.vb&&d2<(range+100)*(range+100)&&d2<nextD){next=&ch;nextD=d2;}
+     float reach=ch.mountain?mountainRange:range;
+     if(d2>(reach+300)*(reach+300)){if(ch.vb){ch.vb->Release();ch.vb=nullptr;}continue;}
+     if(!ch.vb&&d2<(reach+240)*(reach+240)&&d2<nextD){next=&ch;nextD=d2;}
    }
    if(next)fillChunk(dev,*next);
    for(auto& ch:chunks){
      float d2=boxDist2(ch.x,ch.y,ch.z,ch.hx,ch.hy,ch.hz,eye[0],eye[1],eye[2]);
-     if(d2>range*range)continue;
+     float reach=ch.mountain?mountainRange:range;
+     if(d2>reach*reach)continue;
      float dx=ch.x-eye[0],dy=ch.y-eye[1],dz=ch.z-eye[2],r=ch.r;
      float front=proj._34*(dx*view._13+dy*view._23+dz*view._33);
      if(front< -r)continue;
@@ -2722,12 +2833,15 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
        if(ch.vb){
          UINT first=tiles[run].first,last=tiles[end-1].first+UINT(tiles[end-1].v.size());
          submitVB(ch.vb,first,last-first);
+       }else{
+         for(int j=run;j<end;j++)submitUP(tiles[j].v.data(),tiles[j].v.size());
        }
        run=-1;
      };
      for(int k=ch.first;k<ch.first+ch.count;k++){
        auto& t=tiles[k];
-       bool show=!(t.parent&&resident[t.parent]==1)&&resident[t.id]==1&&(size_t(k)>=present.size()||present[k])&&inRange(t,eye[0],eye[1],eye[2],range);
+       bool exists=(t.lastVisible&&frameNumber-t.lastVisible<=6)||size_t(k)>=present.size()||present[k];
+       bool show=exists&&inRange(t,eye[0],eye[1],eye[2],reach)&&showSurface(t,eye[0],eye[1],eye[2]);
        if(show){if(run<0)run=k;}
        else flush(k);
      }
@@ -2753,8 +2867,14 @@ static int renderSnow(IDirect3DDevice9 *dev,bool inScene){
  rs(D3DRS_ZWRITEENABLE,1);rs(D3DRS_ALPHATESTENABLE,1);
  rs(D3DRS_ALPHAFUNC,D3DCMP_GREATER);rs(D3DRS_ALPHAREF,5);
  if(drawnSize&&SUCCEEDED(hr)){
-   if(driftVB&&uploadedBuild==builds)submitVB(driftVB,0,UINT(drawnSize));
-   else if(!asyncBuild)submitUP(mesh.data(),drawnSize);
+   auto drawRange=[&](size_t first,size_t count){
+     if(!count||FAILED(hr))return;
+     if(driftVB&&uploadedBuild==builds)submitVB(driftVB,UINT(first),UINT(count));
+     else if(!asyncBuild)submitUP(mesh.data()+first,count);
+   };
+   drawRange(0,drawnExhaustStart);
+   rs(D3DRS_ZWRITEENABLE,0);
+   drawRange(drawnExhaustStart,drawnSize-drawnExhaustStart);
  }
  rs(D3DRS_ZWRITEENABLE,0);rs(D3DRS_ALPHATESTENABLE,0);
  if(!flakes.empty()&&SUCCEEDED(hr)){
@@ -2810,7 +2930,9 @@ API void snow_timing(float* out){
  out[0]=buildMs;out[1]=renderMs;out[2]=peakBuildMs;out[3]=renderPeak;out[4]=chunkPeak;out[5]=uploadPeak;out[6]=snapPeak;
 }
 
-// GTA SA 1.0, plugin-sdk renderEffectsEvent. The game owns BeginScene/EndScene.
+// RenderEffects: last no-argument call before FxManager::Render (0x53E1A0).
+// The late 0x53E222 event paints snow over already blended exhaust sprites.
+static constexpr DWORD sceneCallRva=0x13E18E;
 namespace {
 using Effects=void(__cdecl*)();
 Effects originalEffects=nullptr;
@@ -2843,7 +2965,7 @@ static int installScene(){
  if(!originalEffects){
    auto base=(BYTE*)GetModuleHandleW(nullptr);
    if(uintptr_t(base)!=0x400000)return -10;
-   auto site=base+0x13e222;
+   auto site=base+sceneCallRva;
    if(site[0]!=0xe8)return -10;
    auto target=site+5+*reinterpret_cast<int32_t*>(site+1);
    // Other graphics plugins may already have installed their callback here.

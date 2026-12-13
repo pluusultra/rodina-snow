@@ -68,7 +68,8 @@ for (const [, ipl] of dat.matchAll(/^IPL[ \t]+([^\r\n]+?\.ipl)/gmi)) {
         if (!inside || a.length < 10 || (+a[2] & 255)) continue;
         const name = a[1].toLowerCase() + '.dff';
         if (!files.has(name) || /^lod|_lod|^l[o0]d/.test(name)) continue;
-        const list = lights(name);
+        // 1290 has a point fill on the pole below the two visible heads.
+        const list = lights(name).filter(l => !(+a[0] === 1290 && Math.hypot(l.pos[0],l.pos[1]) < .5 && !l.corona));
         if (!list.length) continue;
         const [tx, ty, tz, qx, qy, qz, qw] = a.slice(3, 10).map(Number);
         if (![tx, ty, tz, qx, qy, qz, qw].every(Number.isFinite)) continue;

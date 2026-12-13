@@ -32,7 +32,7 @@ Vec playerPos{};
 struct Resistance {bool vehicle=false,driver=false;float depth=0,decel=0,lead=0;};
 Resistance resistance;
 string climate="normal";
-struct Jet {bool on=false,word=false; float time=0,next=.9f; Matrix start{}; int index=0;};
+struct Jet {bool on=false,word=false; float time=0,next=.9f; Matrix start{}; int index=0; Vec outlet{0,.36f,-.055f}; bool posed=false;};
 Jet jet;
 void message(const char* fmt,...){
     char buf[144]="[RodinaSnow] ";
@@ -128,7 +128,7 @@ void __cdecl command(const char* arg){
     }else {message("/rsnow start | 0-100 | hold | melt | off | status | here | depth | distance | tracks | trees | objects | physics");return;}
     message("%s",s.c_str());
 }
-void __cdecl pissCommand(const char*){command("piss");}
+void __cdecl pissCommand(const char* arg){command(arg && !_stricmp(arg,"anton")?"piss anton":"piss");}
 }
 #include "light.inl"
 namespace winter {
@@ -301,6 +301,7 @@ bool plough(Trail& t,const Matrix& car,float floor){
     }
     t.edge=p;t.axis=r;t.cut=true;return true;
 }
+static int exhaustSlot=1;
 void drive(BYTE* e,const Matrix& m,BYTE* driver,float dt,const float* box=nullptr){
     if(driver){
         if(resistance.lead>0)++changes;
@@ -323,6 +324,10 @@ void drive(BYTE* e,const Matrix& m,BYTE* driver,float dt,const float* box=nullpt
     float half=rail?.72f:clamp(w*.405f,.18f,1.3f),axle=rail?len*.4f:min(2.8f,len*.27f);
     float width=rail?.09f:clamp(w*.08f,.115f,.205f);
     float floor=m.p.z+bottom;
+    if(!rail&&m.u.z>.55f&&(own||exhaustSlot<11)){
+        Vec rear=m.at((box[0]+box[3])*.5f,box[1],bottom);
+        fx.exhaust[own?0:exhaustSlot++]={rear.x,rear.y,rear.z,m.f.x,m.f.y,min(w*.5f,2.f)};
+    }
     bool cutting=!rail&&!blades.empty()&&plough(t,m,floor);
     float gap=rail?clamp(len*.25f,1.f,5.f):own?clamp(len*.025f,.10f,.35f):clamp(len*.1f,.45f,3.f);
     if(!cutting&&(!t.valid||(m.p-t.body).length()>=gap||abs(m.p.z-t.body.z)>.5f)){
@@ -418,7 +423,7 @@ vector<Vec> makePen(){
         pen.push_back({0,0,-1});
         for(size_t j=1;j<stroke.size();j++){
             Vec a=stroke[j-1],d=stroke[j]-a;int n=int(ceilf(d.length()/.024f));
-            for(int i=0;i<=n;i++)pen.push_back(a+d*(float(i)/n)+Vec{-.87f,.62f,0});
+            for(int i=0;i<=n;i++)pen.push_back(a+d*(float(i)/n)+Vec{-.87f,1.45f,0});
         }
     }
     return pen;
@@ -435,14 +440,32 @@ void animate(float old,float now){
     using Play=void(__thiscall*)(void*,const char*,const char*,float,int,int,int,int,int);
     if(ped)reinterpret_cast<Play>(samp+0xAC9A0)(ped,"PISS_LOOP",lib,4,1,0,0,0,1050);
 }
-void updateJet(const Matrix& m,float dt,bool car){
+// Capture the bent pose once in ped space. Loop restarts and pen motion
+// must not pull the source back through the thighs.
+void poseJet(Jet& j,const Matrix& m,Vec right,Vec left){
+    if(j.posed)return;
+    Vec hands=(right+left)*.5f-m.p;
+    float f=hands.x*m.f.x+hands.y*m.f.y;
+    float side=hands.x*m.r.x+hands.y*m.r.y;
+    if(!(f>.12f && f<.62f && abs(side)<.22f && abs(hands.z)<.32f &&
+         (right-left).length()<.4f && abs(right.z-left.z)<.26f))return;
+    j.outlet={clamp(side,-.06f,.06f),max(.30f,f+.065f),clamp(hands.z-.035f,-.16f,.055f)};
+    j.posed=true;
+}
+void updateJet(BYTE* player,const Matrix& m,float dt,bool car){
     if(!jet.on)return;
     if(jet.time<.9f)jet.start=m;
     jet.time+=dt;
     if(car||jet.time>25||(jet.start.p-m.p).length()>.18f||abs(jet.start.p.z-m.p.z)>.2f){jet={};snow_jet(nullptr);return;}
     animate(jet.time-dt,jet.time);
     if(jet.time<.9f)return;
-    Vec end=jet.start.at(0,.78f,0);
+    if(!jet.posed && field<void*>(player,0x18)){
+        auto bone=reinterpret_cast<void(__thiscall*)(BYTE*,Vec&,unsigned,bool)>(0x5E4280);
+        Vec right{},left{};
+        bone(player,right,24,true);bone(player,left,34,false);
+        poseJet(jet,m,right,left);
+    }
+    Vec end=jet.start.at(0,1.55f,0);
     if(jet.word){
         static const auto pen=makePen();
         int next=int((jet.time-.9f)*pen.size()/14);
@@ -456,7 +479,8 @@ void updateJet(const Matrix& m,float dt,bool car){
     }else if(jet.time>=jet.next){
         snow_stain(end.x,end.y,m.p.z-1,.085f);jet.next=jet.time+.12f;
     }
-    Vec start=jet.start.at(0,.065f,-.055f);
+    Vec start=m.at(jet.outlet.x,jet.outlet.y,jet.outlet.z);
+    jetForwardX=m.f.x;jetForwardY=m.f.y;
     float coords[]={start.x,start.y,start.z,end.x,end.y,m.p.z-.945f+snow_depth_at(end.x,end.y,m.p.z-1)};
     snow_jet(coords);
 }
@@ -465,6 +489,35 @@ bool residentModel(unsigned id){
     BYTE* info=global<BYTE*>(0xA9B0C8+4*id);
     return info&&field<void*>(info,0x1C);
 }
+// GTA SA 1.0 CRenderer, regular entities and visible LODs. Extended clients
+// can relocate the lists; ignore unavailable lists and fall back to streaming.
+static void readSurfaceVisibility(){
+    ++frameNumber;
+    __try{
+        unsigned counts[]={global<unsigned>(0xB76844),global<unsigned>(0xB76840)};
+        BYTE** lists[]={reinterpret_cast<BYTE**>(0xB75898),reinterpret_cast<BYTE**>(0xB748F8)};
+        if(counts[0]>1000||counts[1]>1000)return;
+        for(int list=0;list<2;list++)for(unsigned i=0;i<counts[list];i++){
+            BYTE* e=lists[list][i];
+            if(!e)continue;
+            unsigned id=field<unsigned short>(e,0x22);
+            if(firstModel[id]<0)continue;
+            auto m=matrix(e);Vec pos=m?m->p:field<Vec>(e,4);
+            markVisible(id,pos.x,pos.y,pos.z);
+        }
+    }__except(EXCEPTION_EXECUTE_HANDLER){++frameNumber;}
+}
+static unsigned nearbyIds[65536];
+static int nearbyCount=0;
+static void pollNewSurfaces(){
+    // Pick up arrivals between the full scans without shortening the unload grace.
+    for(int i=0;i<nearbyCount;i++){
+        unsigned id=nearbyIds[i];
+        if(!resident[id]&&residentModel(id)){
+            resident[id]=1;modelGrace[id]=2;residentPending=true;
+        }
+    }
+}
 void refresh(IDirect3DDevice9* device){
     D3DMATRIX v{};Vec eye=playerPos;
     if(SUCCEEDED(device->GetTransform(D3DTS_VIEW,&v))){
@@ -472,9 +525,11 @@ void refresh(IDirect3DDevice9* device){
         for(int i=0;i<3;i++)for(int j=0;j<3;j++)c[i]-=v.m[3][j]*v.m[i][j];
         eye={c[0],c[1],c[2]};
     }
-    static unsigned ids[65536];int n=0;
-    auto mask=snow_models(eye.x,eye.y,eye.z,ids,&n);
-    for(int i=0;i<n;i++)mask[ids[i]]=streamVisible(modelGrace[ids[i]],residentModel(ids[i]));
+    auto mask=snow_models(eye.x,eye.y,eye.z,nearbyIds,&nearbyCount);
+    for(int i=0;i<nearbyCount;i++){
+        unsigned id=nearbyIds[i];
+        mask[id]=streamVisible(modelGrace[id],residentModel(id));
+    }
 }
 IDirect3DDevice9* update(){
     static unsigned check=0,previous=0;
@@ -496,12 +551,23 @@ IDirect3DDevice9* update(){
     cover=snow_tick(anchor.x,anchor.y,anchor.z,dt,.44f+.56f*sat(min(hour-5,21-hour)*.5f));
     if(fall<0&&cover<=0){stop();return nullptr;}
     ticks++;sample(anchor);snow_fade(dt);
-    updateJet(*matrix(player),dt,car!=nullptr);
+    updateJet(player,*matrix(player),dt,car!=nullptr);
     if(ticks%2==1)findBlades();
+    auto previousExhaust=fx.exhaust[0];
+    fx.exhaust[0]={};
     if(car&&matrix(car)){trails.erase(player);snow_wade_lead(0,0,0,0,0,0);drive(car,*matrix(car),player,dt);}
     else {if(resistance.vehicle){clearPreview();resistance={};++changes;}walk(player,p,true,dt);}
-    if(!(ticks%2)){nearby(true,car);nearby(false,player);}
+    if(previousExhaust.half!=fx.exhaust[0].half)++changes;
+    if(!(ticks%2)){
+        int oldCount=exhaustSlot;
+        exhaustSlot=1;
+        nearby(true,car);nearby(false,player);
+        if(oldCount!=exhaustSlot)++changes;
+        for(int i=exhaustSlot;i<oldCount;i++)fx.exhaust[i]={};
+    }
     if(ticks%4==1&&dynOn&&dynState>=0)scanObjects(p.x,p.y,p.z,true);
+    readSurfaceVisibility();
+    if(ticks%3==1&&ticks%15!=1)pollNewSurfaces();
     if(ticks%15==1){
         refresh(device);
         for(auto it=trails.begin();it!=trails.end();)

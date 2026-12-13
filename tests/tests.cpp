@@ -4,6 +4,29 @@
 #include <cstdio>
 int main(){setvbuf(stdout,nullptr,_IONBF,0);
  {
+   // Check actual render order in the supported game image, without running it.
+   FILE* exe=nullptr;
+   assert(!fopen_s(&exe,(string(getenv("GAME_ROOT"))+"/gta_sa.exe").c_str(),"rb"));
+   IMAGE_DOS_HEADER dos{};IMAGE_NT_HEADERS32 nt{};
+   assert(fread(&dos,sizeof dos,1,exe)==1&&dos.e_magic==IMAGE_DOS_SIGNATURE);
+   assert(!fseek(exe,dos.e_lfanew,SEEK_SET)&&fread(&nt,sizeof nt,1,exe)==1);
+   assert(nt.Signature==IMAGE_NT_SIGNATURE&&nt.OptionalHeader.ImageBase==0x400000);
+   IMAGE_SECTION_HEADER code{};
+   assert(fread(&code,sizeof code,1,exe)==1);
+   constexpr DWORD fxCall=0x13E1A0;
+   static_assert(sceneCallRva+5<=fxCall,"Snow must precede FX");
+   assert(sceneCallRva>=code.VirtualAddress&&fxCall+5<=code.VirtualAddress+code.SizeOfRawData);
+   auto target=[&](DWORD rva){
+     assert(!fseek(exe,code.PointerToRawData+rva-code.VirtualAddress,SEEK_SET));
+     int32_t rel;
+     assert(fgetc(exe)==0xE8&&fread(&rel,sizeof rel,1,exe)==1);
+     return nt.OptionalHeader.ImageBase+rva+5+rel;
+   };
+   assert(target(sceneCallRva)==0x6FAEC0&&target(fxCall)==0x49E650);
+   fclose(exe);
+   puts("PASS client render order: snow before FX particles");
+ }
+ {
    vector<unsigned char> pixels(RW*RW*2);
    D3DLOCKED_RECT l{RW*2,pixels.data()};
    for(int y=30;y<90;y++)for(int x=20;x<32;x++)roadWin[y*RW+x]=255;
@@ -217,8 +240,8 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
   int a=(R+1)*N+R+5;
   for(int k:{a,a+1,a-1,a+N}){relief[k]=1.2f;verts[k].z=1.252f;}
   mesh.clear();
-  stampTriangle(a,a+1,a+N,S/2+80,S/2+16,1,16);
-  stampTriangle(a,a-1,a+N,S/2+80,S/2+16,-1,16);
+  stampTriangle(mesh,a,a+1,a+N,S/2+80,S/2+16,1,16);
+  stampTriangle(mesh,a,a-1,a+N,S/2+80,S/2+16,-1,16);
   assert(heightAt(4,.8f)>.05f&&heightAt(4,.8f)<.25f);
   assert(heightAt(4.45f,.8f)>1.3f&&heightAt(3.55f,.8f)>1.3f);
   puts("PASS immediate waist-high furrow and bilateral banks");
@@ -284,6 +307,35 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
   snow_mode(1,1);snow_fade(155);build();assert(!hasInk&&!hasBlade);
   snow_weather(.35f);buildFlakes();size_t few=flakes.size();
   snow_weather(2.4f);buildFlakes();assert(flakes.size()>few*2);
+  {
+    float savedRate=rate;rate=0;
+    winter::Matrix pose{};pose.r={1,0,0};pose.f={0,1,0};pose.u={0,0,1};pose.p={0,0,1};
+    winter::Jet stream{};
+    winter::poseJet(stream,pose,{.3f,0,.92f},{-.3f,0,.92f});
+    assert(!stream.posed && stream.outlet.y>=.30f);
+    winter::poseJet(stream,pose,{.06f,.37f,1.01f},{-.06f,.35f,.99f});
+    assert(stream.posed && abs(stream.outlet.y-.425f)<1e-5f);
+    winter::poseJet(stream,pose,{.06f,.20f,1},{-.06f,.20f,1});
+    auto origin=pose.at(stream.outlet.x,stream.outlet.y,stream.outlet.z);
+    assert(abs(origin.y-.425f)<1e-5f && abs(origin.z-.965f)<1e-5f);
+    for(auto p:winter::makePen())if(p.z>=0){
+      assert(p.y>=1.45f);
+      float coords[]={origin.x,origin.y,origin.z,p.x,p.y,.2f};
+      snow_jet(coords);buildFlakes();
+      assert(flakes.size()>=192);
+      auto first=flakes.end()-192;
+      for(int i=0;i<=4;i++){
+        auto a=first+6*i;
+        assert(abs(a->x-.0065f-.004f*i/32)<1e-5f);
+        assert(abs(a->y-origin.y-.8f*i/32)<1e-5f && abs(a->z-origin.z+.04f*i/32)<1e-5f);
+      }
+      for(auto v=first;v!=flakes.end();++v)assert(v->y>=origin.y-1e-5f);
+      auto a=flakes.end()-2;
+      assert(abs((a[0].x+a[1].x)*.5f-p.x)<1e-5f && abs((a[0].y+a[1].y)*.5f-p.y)<1e-5f);
+    }
+    snow_jet(nullptr);rate=savedRate;
+    puts("PASS fixed jet origin and tangent for every letter");
+  }
   float x0=wrapNear(3+windTravel,0,34);
   for(int i=0;i<300;i++){
     snow_tick(.01f*i,0,1,.016f,1);
@@ -480,7 +532,58 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
   tx->LockRect(0,&lr,nullptr,D3DLOCK_READONLY);bool back=!memcmp(lr.pBits,t.orig[0].data(),t.orig[0].size());tx->UnlockRect(0);
   assert(back);tx->Release();puts("PASS tree texture tint and restore");
  }
+ {
+   assert(snowGrass("dr_grass_1")&&snowGrass("LOD_dr_grass_1")&&!snowGrass("mnt1_road_1")&&!snowGrass("arh25pfncb"));
+   IDirect3DTexture9* tx=nullptr;
+   assert(SUCCEEDED(dev->CreateTexture(16,16,0,0,D3DFMT_DXT3,D3DPOOL_MANAGED,&tx,nullptr)));
+   D3DLOCKED_RECT lr{};
+   for(UINT l=0;l<tx->GetLevelCount();++l){
+     assert(SUCCEEDED(tx->LockRect(l,&lr,nullptr,0)));
+     memset(lr.pBits,0x37,lr.Pitch*max(1u,(16u>>l)/4));tx->UnlockRect(l);
+   }
+   TreeTex ground;ground.tex=tx;ground.hedge=true;
+   assert(tintTexture(ground,1));
+   for(int pass=0;pass<2;++pass){
+     if(pass)assert(tintTexture(ground,0));
+     for(UINT l=0;l<tx->GetLevelCount();++l){
+       assert(SUCCEEDED(tx->LockRect(l,&lr,nullptr,D3DLOCK_READONLY)));
+       auto data=(BYTE*)lr.pBits;
+       assert(!memcmp(data,ground.orig[l].data(),8));
+       assert((memcmp(data+8,ground.orig[l].data()+8,8)==0)==(pass==1));
+       tx->UnlockRect(l);
+     }
+   }
+   tx->Release();puts("PASS grass DXT3 alpha, mips and restore");
+ }
  DWORD lit=readCenter();
+ {
+   // A particle 2 cm above the road, below the drift surface.
+   auto probe=[&](float rearY,float obstacle){
+     fx.exhaust[0]={0,rearY,0,0,1,1};build();
+     assert(drawnExhaustStart>0&&drawnExhaustStart<drawnSize);
+     dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1-.1f/obstacle,0);
+     assert(snow_draw(dev)>0);
+     if(obstacle==6)assert(readCenter()==lit);
+     IDirect3DStateBlock9* state=nullptr;
+     assert(SUCCEEDED(dev->CreateStateBlock(D3DSBT_ALL,&state)));
+     dev->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE);
+     dev->SetRenderState(D3DRS_LIGHTING,0);
+     dev->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE);
+     dev->SetRenderState(D3DRS_ZENABLE,TRUE);
+     struct Point {float x,y,z,w;DWORD color;};
+     float z=1-.1f/5.98f;
+     Point particle[]={{0,0,z,1,0xffff00ff},{800,0,z,1,0xffff00ff},{0,600,z,1,0xffff00ff}};
+     assert(SUCCEEDED(dev->BeginScene()));
+     assert(SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST,1,particle,sizeof(Point))));
+     assert(SUCCEEDED(dev->EndScene()));
+     state->Apply();state->Release();
+     return readCenter()==0xff00ff;
+   };
+   assert(probe(1,6)&&!probe(1,5)&&!probe(-2,6));
+   fx.exhaust[0]={};build();
+   assert(drawnExhaustStart==drawnSize);
+   puts("PASS exhaust above snow, occluded by body and outside rear zone");
+ }
  {
    dev->SetRenderState(D3DRS_FOGCOLOR,0xffffbb55);
    snow_mode(1,1);snow_weather(2.35f);
@@ -545,6 +648,16 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  DWORD dark=roadPixel(0xff000000),bright=roadPixel(0xffffffff);
  printf("200m road over black %06lx white %06lx\n",dark,bright);
  assert((dark&255)>90&&(bright&255)-(dark&255)<6&&(bright&255)<195);
+ // A nearer, off-camera chunk consumes the background upload slot.
+ // The visible road must still cover the green background on this first frame.
+ Tile offscreen=road;offscreen.id=43;offscreen.parent=0;offscreen.x=180;offscreen.z=200;
+ tiles.push_back(offscreen);regroup();
+ DWORD direct=roadPixel(0xff00ff00);
+ assert(!chunks.front().vb&&chunks.back().vb);
+ DWORD cached=roadPixel(0xff00ff00);
+ assert(direct==cached&&direct!=0x00ff00);
+ puts("PASS first visible frame matches cached terrain over green");
+ tiles.resize(1);regroup();assert(roadPixel(0xff000000)==dark);
  auto terrainBuffer=chunks.front().vb;assert(terrainBuffer);
  lostDevice();assert(chunks.front().vb==terrainBuffer);
  assert(SUCCEEDED(dev->Reset(&pp)));
@@ -591,6 +704,79 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  assert(roofLit==roofShelter);
  int loaded=snow_load("../assets/RodinaSnow.bin");assert(loaded>1000000);
  for(auto& t:tiles)assert(!wheelRide(t.id));
+ {
+   auto it=find_if(tiles.begin(),tiles.end(),[](const Tile& t){return t.id==14180;});
+   assert(it!=tiles.end()&&it->partner>=0&&it->mountain);
+   const Tile& a=*it;const Tile& b=tiles[a.partner];
+   assert(b.id==14181&&b.mountain);
+   resident[a.id]=resident[b.id]=1;
+   auto detail=[&](float d){return showSurface(a,a.ox+d,a.oy,a.oz);};
+   assert(detail(250));
+   for(int i=0;i<120;i++)assert(detail(i%2?311:289));
+   assert(!detail(330));
+   for(int i=0;i<120;i++)assert(!detail(i%2?311:289));
+   D3DMATRIX old=view;
+   view={};view._11=view._22=view._44=1;view._33=-1;view._43=340;
+   vector<V> base[2]={a.v,b.v};
+   for(auto& layer:base)for(auto& v:layer){v.z-=.042f;v.color=0xff00ff00;}
+   int samples=0,leaks=0;
+   snow_reset();snow_mode(1,0);snow_tick(-1519.1978f,274.9747f,173.0602f,.016f,1);
+   for(int k=0;k<48;k++){
+     ++frameNumber;
+     int farMesh=(k/6)%2;auto& active=farMesh?b:a;
+     markVisible(active.id,active.ox,active.oy,active.oz);
+     float travel=(k%24)*3.f;
+     view._41=1519.1978f+travel*.96715f;view._42=-274.9747f-travel*.25417f;
+     dev->SetTransform(D3DTS_VIEW,&view);
+     dev->Clear(0,nullptr,D3DCLEAR_TARGET|D3DCLEAR_ZBUFFER,0xff000000,1,0);
+     dev->SetFVF(D3DFVF_XYZ|D3DFVF_DIFFUSE);dev->SetRenderState(D3DRS_ZWRITEENABLE,TRUE);
+     assert(SUCCEEDED(dev->BeginScene()));
+     assert(SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST,UINT(base[farMesh].size()/3),base[farMesh].data(),sizeof(V))));
+     dev->EndScene();
+     if(readCenter()!=0x00ff00)continue;
+     samples++;snow_draw(dev);if(readCenter()==0x00ff00)leaks++;
+   }
+   printf("Gora 06 camera sweep: %d samples, %d green flashes\n",samples,leaks);
+   assert(samples>=42&&leaks==0);
+   resident[a.id]=resident[b.id]=0;frameNumber+=7;
+   view=old;dev->SetTransform(D3DTS_VIEW,&view);
+ }
+ {
+   // The steep grass face under the car used to be absent from the detailed mesh.
+   float hit[6*16]={};
+   int n=snow_probe(-2006.3424f,653.0472f,142.4128f,hit,16);
+   bool detail=false,lod=false;
+   for(int i=0;i<n;i++){
+     detail|=hit[6*i]==14182&&abs(hit[6*i+4]-138.666f)<.05f;
+     lod|=hit[6*i]==14183&&abs(hit[6*i+4]-139.733f)<.05f;
+   }
+   assert(detail&&lod);
+   auto it=find_if(tiles.begin(),tiles.end(),[](const Tile& t){return t.id==14182;});
+   assert(it!=tiles.end()&&it->mountain&&it->partner>=0);
+   const Tile& a=*it;const Tile& b=tiles[a.partner];
+   assert(b.id==14183&&b.mountain);
+   assert(inRange(b,b.x+b.hx+1900,b.y,b.z)&&!inRange(b,b.x+b.hx+2001,b.y,b.z));
+   assert(!inRange(b,b.x+b.hx+1600,b.y,b.z,1500));
+   resident[a.id]=resident[b.id]=1;
+   auto shown=[&](const Tile& t,float distance){return showSurface(t,a.ox+distance,a.oy,a.oz);};
+   assert(shown(a,100)&&!shown(b,100)&&shown(b,450)&&!shown(a,450));
+   markVisible(b.id,b.ox,b.oy,b.oz);
+   assert(!shown(a,100)&&shown(b,100));
+   ++frameNumber;markVisible(a.id,a.ox,a.oy,a.oz);
+   assert(shown(a,450)&&!shown(b,450));
+   resident[a.id]=resident[b.id]=0;
+   for(int i=0;i<600;++i){
+     ++frameNumber;
+     bool nearView=(i/30)%2==0;
+     auto& active=nearView?a:b;
+     if(i%5==0)markVisible(active.id,active.ox,active.oy,active.oz);
+     assert(shown(a,300)==nearView&&shown(b,300)!=nearView);
+   }
+   frameNumber+=7;
+   assert(!shown(a,300)&&!shown(b,300));
+   puts("PASS 600 flight frames with intermittent visibility and delayed streaming");
+   printf("Mountain 14182/14183: steep face, LOD switch and range OK\n");
+ }
  {
    snow_reset();snow_mode(1,0);snow_depth(2);memset(resident,1,sizeof resident);
    snow_tick(770,1544,12.84f,.016f,1);build();

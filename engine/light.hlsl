@@ -249,16 +249,42 @@ float4 shaftPS(float3 view:TEXCOORD0,float2 vpos:VPOS):COLOR{
     float d=tex2Dlod(depthTex,float4(uv*texScale.xy,0,0)).r;
     if(d<.999995)leave=min(leave,length(viewAt(uv,d)));
     clip(leave-enter-.01);
-    float noise=frac(52.9829189*frac(dot(vpos,float2(.06711056,.00583715))));
-    float step=(leave-enter)/8;
+    float offset=frac(52.9829189*frac(dot(vpos,float2(.06711056,.00583715))));
+    int samples=8;
+    [branch] if(shaft[2].w>=1.5){
+        // Clip the lamp interval to y >= cosOuter * length(s). The box
+        // already excludes the negative cone. Work near the lamp to keep
+        // the quadratic accurate even for distant, narrow cone tips.
+        float closest=-dot(lo,ld);
+        float3 p=lo+ld*closest;
+        float cos2=shaft[1].w*shaft[1].w;
+        float a=ld.y*ld.y-cos2,b=p.y*ld.y,c=p.y*p.y-cos2*dot(p,p);
+        float disc=b*b-a*c;
+        clip(disc);
+        // Stable roots of a*t*t + 2*b*t + c = 0, including grazing rays.
+        float q=-b-(b>=0?1:-1)*sqrt(max(0,disc));
+        float tA=q/(abs(a)<1e-7?(a<0?-1e-7:1e-7):a);
+        float tB=c/(abs(q)<1e-10?1e-10:q);
+        float nearT=closest+min(tA,tB),farT=closest+max(tA,tB);
+        if(a<0 || ld.y>0)enter=max(enter,a<0?nearT:farT);
+        if(a<0 || ld.y<0)leave=min(leave,a<0?farT:nearT);
+        clip(leave-enter-.001);
+        offset=.5;
+        samples=16;
+    }
+    float step=(leave-enter)/samples;
     float sum=0;
-    [loop] for(int k=0;k<8;k++){
-        float3 s=lo+ld*(enter+step*(k+noise));
+    [loop] for(int k=0;k<samples;k++){
+        float3 s=lo+ld*(enter+step*(k+offset));
         float dist=max(length(s),.05);
         float3 v=s/dist;
         float c;
         if(shaft[2].w<1.5)c=beam(float3(v.x,v.y,v.z),float3(0,1,0),float3(1,0,0),float3(0,0,1),shaft[2].w)/(1+dist*.25);
-        else c=smoothstep(shaft[1].w,shaft[1].w+.22,v.y)/(1+dist*dist*.12);
+        else {
+            float scatter=smoothstep(shaft[1].w,1.0,v.y);
+            float bottom=1-smoothstep(.85*len,len,s.y);
+            c=scatter*bottom/(1+dist*dist*.12);
+        }
         float phase=.55+1.1*pow(saturate(dot(v,-ld)),3);
         sum+=c*phase;
     }

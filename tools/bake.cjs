@@ -43,7 +43,11 @@ function occlude(a,b,c,down){
 let modelId,parentId,origin,lods=0,roofs=0;let here=[],picks=0;
 function add(a,b,c,kind,mat,name,group){
  let x=b[0]-a[0],y=b[1]-a[1],z=b[2]-a[2],u=c[0]-a[0],v=c[1]-a[1],w=c[2]-a[2],nx=y*w-z*v,ny=z*u-x*w,nz=x*v-y*u,l=Math.sqrt(nx*nx+ny*ny+nz*nz);
- if(!(nz>.34*l&&nz>.0001)||!Number.isFinite(a[2]))return;
+ // Kind 254 marks natural mountain surfaces, including their lower-detail meshes.
+ const mountain=kind===255 && /^(?:lod_?)?(?:rod_)?(?:gora(?:rz)?[_0-9]|sopka[_0-9]|mountain[_0-9])/.test(name)
+     && /grass|gras|trav|cliff|rock|soil|ground|earth|gazon|land|grnt|dirt/.test(mat);
+ if(mountain)kind=254;
+ if(!(nz>(mountain?Math.cos(85*Math.PI/180):.34)*l&&nz>.0001)||!Number.isFinite(a[2]))return;
  // Preserve narrow curb caps separately from the much larger pavement using the same texture.
  if(/bord|curb|kerb|porebr|por[e]?br|bordur/.test(mat)&&nz>.94*l){
    const span=Math.max(Math.hypot(x,y),Math.hypot(u,v),Math.hypot(u-x,v-y));
