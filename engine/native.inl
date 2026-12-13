@@ -712,5 +712,6 @@ void attachSnow(){
     if(nt->OptionalHeader.AddressOfEntryPoint!=0x424570||nt->OptionalHeader.SizeOfImage!=0x1177000)return;
     if(installScene()<0)OutputDebugStringA("RodinaSnow: incompatible scene callback");
 }
-API void rs_command(const char* s){winter::command(s);}
-API float rs_cover(){return winter::enabled?winter::cover:-1.f;}
+// Exported for the test host (tests/host.cpp).
+extern "C" __declspec(dllexport) void rs_command(const char* s){winter::command(s);}
+extern "C" __declspec(dllexport) float rs_cover(){return winter::enabled?winter::cover:-1.f;}

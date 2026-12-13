@@ -162,7 +162,7 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
  }
  assert(count>2700);build();auto mid=mesh.size();
  assert(mid>0&&at(-5,0).cover==0&&at(5,0).cover<at(0,0).cover);
- snow_mark(0,0,1,1);assert(at(0,0).track==1);snow_fade(36);assert(at(0,0).track>.39f&&at(0,0).track<.41f);snow_fade(25);assert(at(0,0).track==0);
+ trackCell(0,0,1,1);++changes;assert(at(0,0).track==1);snow_fade(36);assert(at(0,0).track>.39f&&at(0,0).track<.41f);snow_fade(25);assert(at(0,0).track==0);
  snow_mode(1,0);build();assert(mesh.size()>0 && maxDepth>.25f);printf("Peak drift %.2fm\n",maxDepth);
  auto heightAt=[](float x,float y){
    for(auto v:mesh)if(abs(v.x-x)<.001f&&abs(v.y-y)<.001f)return v.z;
@@ -221,7 +221,7 @@ int main(){setvbuf(stdout,nullptr,_IONBF,0);
    puts("PASS continuous 16 m tyre path across two frames and teleport rejection");
  }
  float left=heightAt(-.8f,0),right=heightAt(.8f,0),middle=heightAt(0,0);
- for(int j=-20;j<=20;j++)for(int i:{-1,1})snow_mark(.8f*i,j*.08f,0,.16f);
+ for(int j=-20;j<=20;j++)for(int i:{-1,1})snow_track(.8f*i,j*.08f,0,.8f*i,j*.08f,0,.16f);
  build();
  printf("Tire depth L %.3f R %.3f centre %.3f m\n",left-heightAt(-.8f,0),right-heightAt(.8f,0),middle-heightAt(0,0));
  assert(left-heightAt(-.8f,0)>.03f&&right-heightAt(.8f,0)>.03f&&abs(heightAt(0,0)-middle)<.001f);

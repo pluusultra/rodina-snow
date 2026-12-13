@@ -10,7 +10,8 @@
 #include <climits>
 #include <string>
 #include "ResourceStream.h"
-#define API extern "C" __declspec(dllexport)
+// Engine entry points. Internal to the ASI: only rs_command and rs_cover are exported.
+#define API extern "C"
 using namespace std;
 static double clockMs();
 namespace {
@@ -339,11 +340,6 @@ API void snow_track(float x0,float y0,float z0,float x1,float y1,float z1,float 
  int n=max(1,int(len/.4f));
  for(int k=0;k<=n;k++){float t=float(k)/n;trackCell(x0+(x1-x0)*t,y0+(y1-y0)*t,z0+(z1-z0)*t,width);}
  ++changes;
-}
-// Compatibility: a single wheel contact point, or a wide wear mark (width >= .5).
-API void snow_mark(float x,float y,float z,float width){
- if(width<.5f){snow_track(x,y,z,x,y,z,width);return;}
- trackCell(x,y,z,width);++changes;
 }
 // A walking ped ploughs a furrow: (x0,y0)-(x1,y1) on ground z, s0 = path length at the start.
 // The furrow depth follows the drift height, so it only shows in deep snow.
@@ -769,7 +765,6 @@ API int snow_probe(float x,float y,float z,float* out,int room){
  }
  return n;
 }
-API int snow_presence(int* missing){if(missing)*missing=presentMissing;return presenceState;}
 // ---------------------------------------------------------------- server objects
 // Objects created by the server (CreateObject: event mappings, slopes, grass plates, floors) are
 // not in the map files, so RodinaSnow.bin has no snow for them and only the rays (24 m) saw them.
@@ -2342,9 +2337,6 @@ bool snowGrass(const char* name){
  return false;
 }
 struct FoundTex {void* rw;void* raster;int width;char name[32];};
-// Stages of the last pass, for /rsnow status: model infos, TXDs loaded, textures, name matches,
-// D3D textures found, managed DXT/ARGB, tinted; raster offset of the D3D texture.
-int treeDiag[8];
 // GTA SA 1.0: CTxdStore::ms_pTxdPool (0xC8800C), TxdDef 12 bytes (RwTexDictionary* first),
 // CBaseModelInfo::m_nTxdIndex (+0xA). RwTexDictionary: texture list head at +8; RwTexture:
 // raster +0, list link +8, name +0x10. RwRaster width +0xC.
@@ -2360,7 +2352,6 @@ int readTreeTextures(const int* models,int n,FoundTex* out,int room){
    for(int k=0;k<n&&used<room;k++){
      int m=models[k];if(m<=0||m>=20000)continue;
      BYTE* info=((BYTE**)0xA9B0C8)[m];if(!info)continue;
-     treeDiag[0]++;
      // The TXD and its parents (txdp): foliage may live in a shared parent dictionary.
      for(int txd=*(int16_t*)(info+0xA),depth=0;txd>=0&&txd<size&&depth<4&&used<room;depth++){
      if(flags[txd]&0x80)break;
@@ -2370,7 +2361,6 @@ int readTreeTextures(const int* models,int n,FoundTex* out,int room){
      if(nv<512)visited[nv++]=txd;
      BYTE* dict=*(BYTE**)entry;
      if(!dict){txd=parent;continue;}
-     treeDiag[1]++;
      BYTE* head=dict+8;BYTE* link=*(BYTE**)head;
      for(int guard=0;link&&link!=head&&guard<2048&&used<room;guard++){
        BYTE* tex=link-8;FoundTex& f=out[used];
@@ -2526,10 +2516,8 @@ int treeCount=0,treeTinted=0;
 void treeUpdate(float foliage,int budget,float grass=0){
  if(treesBroken||treeModels.empty()||!textureVtable)return;
  static FoundTex found[16384];
- memset(treeDiag,0,sizeof treeDiag);
  int n=readTreeTextures(treeModels.data(),int(treeModels.size()),found,16384);
- if(n<0){treesBroken=true;treeTex.clear();treeDiag[7]=n;return;}
- treeDiag[2]=n;
+ if(n<0){treesBroken=true;treeTex.clear();return;}
  for(auto& t:treeTex)t.seen=false;
  int count=0,tinted=0;
  for(int i=0;i<n;i++){
@@ -2538,13 +2526,9 @@ void treeUpdate(float foliage,int budget,float grass=0){
    bool wanted=ground;
    for(auto& name:treeNames)if(!_stricmp(name.c_str(),found[i].name)){wanted=true;break;}
    if(!wanted)continue;
-   treeDiag[3]++;
    IDirect3DTexture9* tex=rasterTexture(found[i].raster,textureVtable,&rasterOffset,found[i].width);
    if(!tex)continue;
    D3DSURFACE_DESC d{};if(FAILED(tex->GetLevelDesc(0,&d))||int(d.Width)!=found[i].width)continue;
-   treeDiag[4]++;
-   if(d.Pool==D3DPOOL_MANAGED&&(d.Format==D3DFMT_DXT1||d.Format==D3DFMT_DXT3||d.Format==D3DFMT_DXT5||d.Format==D3DFMT_A8R8G8B8||d.Format==D3DFMT_X8R8G8B8))treeDiag[5]++;
-   else treeDiag[7]=int(d.Pool)*1000+int(d.Format&0xff);
    TreeTex* e=nullptr;
    for(auto& t:treeTex)if(t.rw==found[i].rw&&t.tex==tex){e=&t;break;}
    if(!e){treeTex.push_back({});e=&treeTex.back();e->rw=found[i].rw;e->tex=tex;}
@@ -2564,7 +2548,7 @@ void treeUpdate(float foliage,int budget,float grass=0){
  }
  treeTex.erase(remove_if(treeTex.begin(),treeTex.end(),[](const TreeTex& t){return !t.seen;}),treeTex.end());
  for(auto& t:treeTex)if(t.applied<=0)t.orig.clear();
- treeCount=count;treeTinted=tinted;treeDiag[6]=tinted;
+ treeCount=count;treeTinted=tinted;
 }
 }
 API int snow_trees(const char* path){
@@ -2586,11 +2570,6 @@ API int snow_trees(const char* path){
 }
 API void snow_trees_enable(int on){treesOn=on!=0;}
 API int snow_trees_state(int* tinted){if(tinted)*tinted=treeTinted;return treesBroken?-1:treeCount;}
-// out[0..7]: see treeDiag; out[8] raster offset; out[9] target level x100; out[10] vtable found.
-API void snow_trees_diag(int* out){
- for(int i=0;i<8;i++)out[i]=treeDiag[i];
- out[8]=rasterOffset;out[9]=int(treeTarget*100+.5f);out[10]=textureVtable?1:0;
-}
 static IDirect3DVertexShader9* vs=nullptr;
 static IDirect3DPixelShader9 *ps=nullptr,*mistPS=nullptr;
 // Read only the first mip of the native Rodina water jet. No shared TXD edits.
@@ -3074,10 +3053,6 @@ static int installScene(){
  return 0;
 }
 
-API int snow_scene(IDirect3DDevice9 *dev){
- if(dev){int rc=installScene();if(rc)return rc;}
- activeDevice=dev;return dev?lastResult:0;
-}
 #ifdef RODINA_ASI
 #include "native.inl"
 #endif
